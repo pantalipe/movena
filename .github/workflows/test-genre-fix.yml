@@ -1,0 +1,53 @@
+name: Test Windows portable (genre metadata)
+on:
+  workflow_dispatch:
+  push:
+    branches: ['ci/genre-fix-test']
+permissions:
+  contents: read
+concurrency:
+  group: genre-fix-test-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  test-windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm ci
+      - run: npm test
+      - run: npm run check:types
+      - run: npm run check:types:frontend
+      - run: npm run setup:mpv
+      - name: Build isolated test executable
+        shell: pwsh
+        run: |
+          $override = @{ identifier = 'com.movena.desktop.test'; productName = 'Movena Teste' } | ConvertTo-Json -Compress
+          Set-Content -LiteralPath 'src-tauri/tauri.test.conf.json' -Value $override -Encoding utf8
+          npx tauri build --no-bundle --config src-tauri/tauri.test.conf.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package unsigned test portable
+        shell: pwsh
+        run: |
+          $stage = 'portable-windows-test'
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item 'src-tauri/target/release/movena.exe' "$stage/Movena.exe"
+          Copy-Item 'src-tauri/lib/mpv-dev/libmpv-2.dll' "$stage/libmpv-2.dll"
+          Copy-Item 'src-tauri/lib/yt-dlp/yt-dlp.exe' "$stage/yt-dlp.exe"
+          Copy-Item 'LICENSE' "$stage/LICENSE"
+          Copy-Item 'THIRD_PARTY_LICENSES.txt' "$stage/THIRD_PARTY_LICENSES.txt"
+          Compress-Archive -Path "$stage/*" -DestinationPath 'Movena-0.1.35-genre-fix-test-portable.zip'
+          Get-FileHash -Algorithm SHA256 'Movena-0.1.35-genre-fix-test-portable.zip' | Format-List | Out-File 'SHA256.txt'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: movena-genre-fix-windows-test
+          path: |
+            Movena-0.1.35-genre-fix-test-portable.zip
+            SHA256.txt
+          retention-days: 7
+
