@@ -63,7 +63,7 @@ jobs:
           cargo test --locked --manifest-path src-tauri/Cargo.toml panda_
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Compile isolated Windows application without installer
-        run: npm run tauri -- build --debug --no-bundle --config src-tauri/tauri.panda-test.conf.json
+        run: npm run tauri -- build --debug --no-bundle --features panda-gui --config src-tauri/tauri.panda-test.conf.json
       - name: Stage experimental binaries and manifest
         shell: pwsh
         run: |
@@ -71,6 +71,14 @@ jobs:
           New-Item -ItemType Directory -Path candidate-artifact | Out-Null
           Copy-Item -LiteralPath src-tauri/target/debug/movena.exe -Destination candidate-artifact/Movena-Panda-Experimental.exe
           Copy-Item -LiteralPath src-tauri/lib/mpv-dev/libmpv-2.dll -Destination candidate-artifact/libmpv-2.dll
+          $exe = [IO.File]::OpenRead("candidate-artifact/Movena-Panda-Experimental.exe")
+          try {
+            $reader = [IO.BinaryReader]::new($exe)
+            $exe.Position = 0x3c
+            $peOffset = $reader.ReadInt32()
+            $exe.Position = $peOffset + 24 + 68
+            if ($reader.ReadUInt16() -ne 2) { throw "Expected Windows GUI subsystem" }
+          } finally { $exe.Dispose() }
           $manifest = @(Get-ChildItem candidate-artifact -File | ForEach-Object { [ordered]@{ file=$_.Name; bytes=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() } })
           $manifest | ConvertTo-Json -Depth 3 | Set-Content candidate-artifact/sha256.json
           Get-PSDrive -PSProvider FileSystem

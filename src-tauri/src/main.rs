@@ -1,5 +1,5 @@
 #![cfg_attr(
-    all(not(debug_assertions), target_os = "windows"),
+    all(target_os = "windows", any(not(debug_assertions), feature = "panda-gui")),
     windows_subsystem = "windows"
 )]
 
