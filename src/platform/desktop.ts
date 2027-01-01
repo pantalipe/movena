@@ -92,9 +92,15 @@ export const desktopApi = {
       target: { kind: 'WebviewWindow', label: 'main' },
     }),
 
+  onPandaMoviesNavigation: (handler: (message: PandaMovieMessage) => void) =>
+    listen<PandaMovieMessage>('panda-movies-navigation', ({ payload }) => handler(payload), {
+      target: { kind: 'WebviewWindow', label: 'main' },
+    }),
+
   minimizeWindow: () => getCurrentWindow().minimize(),
   toggleMaximizeWindow: () => getCurrentWindow().toggleMaximize(),
   closeWindow: () => getCurrentWindow().close(),
+  onCloseRequested: (handler: () => void) => getCurrentWindow().onCloseRequested(handler),
   setAlwaysOnTop: (alwaysOnTop: boolean) => getCurrentWindow().setAlwaysOnTop(alwaysOnTop),
 
   openPath: (options: DesktopOpenDialogOptions) =>

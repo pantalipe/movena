@@ -53,10 +53,14 @@ fn valid_text(text: &str, min: usize, max: usize) -> bool {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 enum Request {
+    Movies {},
     Search { query: String },
     Searchplay { query: String },
+    Searchpage { query: String },
+    Searchplaypage { query: String },
     Select { id: String },
     Play { id: String },
+    Page { id: String, query: String, page: u32 },
 }
 
 #[derive(Clone, Serialize)]
@@ -78,7 +82,18 @@ pub(crate) struct Choice {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum Reply {
-    Results { items: Vec<Choice> },
+    Results {
+        items: Vec<Choice>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<u32>,
+        #[serde(default, rename = "hasMore", skip_serializing_if = "Option::is_none")]
+        has_more: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<String>,
+    },
+    Ready {},
     Pending {},
     Accepted {},
     Unavailable {},
@@ -89,12 +104,26 @@ impl Request {
         match (self, reply) {
             (_, Reply::Unavailable {}) | (Self::Select { .. }, Reply::Pending {}) => true,
             (Self::Play { .. }, Reply::Accepted {}) => true,
-            (Self::Search { .. } | Self::Searchplay { .. }, Reply::Results { items }) => {
-                items.len() <= 5
+            (Self::Movies {}, Reply::Ready {} | Reply::Pending {}) => true,
+            (Self::Search { .. } | Self::Searchplay { .. } | Self::Searchpage { .. } | Self::Searchplaypage { .. } | Self::Page { .. }, Reply::Results { items, page, has_more, previous, next }) => {
+                let paginated = matches!(self, Self::Searchpage { .. } | Self::Searchplaypage { .. } | Self::Page { .. });
+                let expected_page = if let Self::Page { page, .. } = self { *page } else { 0 };
+                let metadata = if paginated {
+                    *page == Some(expected_page) && expected_page < 20_000
+                        && has_more.is_some()
+                        && previous.is_some() == (expected_page > 0) && next.is_some() == (*has_more == Some(true))
+                        && (*has_more != Some(true) || (items.len() == 5 && expected_page < 19_999))
+                } else { page.is_none() && has_more.is_none() && previous.is_none() && next.is_none() };
+                metadata && previous.iter().chain(next.iter()).all(|id| hex(id, 32))
+                    && !(previous.is_some() && previous == next)
+                    && items.iter().enumerate().all(|(i, item)|
+                        !items[..i].iter().any(|other| other.id == item.id)
+                        && previous.as_ref() != Some(&item.id) && next.as_ref() != Some(&item.id))
+                    && items.len() <= 5
                     && items
                         .iter()
                         .all(|item| hex(&item.id, 32) && valid_text(&item.title, 1, 96)
-                            && (item.play.is_none() || matches!(self, Self::Searchplay { .. }) && item.play == Some(true)))
+                            && (item.play.is_none() || matches!(self, Self::Searchplay { .. } | Self::Searchplaypage { .. } | Self::Page { .. }) && item.play == Some(true)))
             }
             _ => false,
         }
@@ -109,6 +138,17 @@ fn trusted_page(label: &str, url: &url::Url) -> bool {
         && url.path() == "/movies"
 }
 
+fn trusted_root_page(label: &str, url: &url::Url) -> bool {
+    label == "main" && url.origin().ascii_serialization() == "http://tauri.localhost"
+        && url.username().is_empty() && url.password().is_none()
+        && matches!(url.path(), "/" | "/movies" | "/series" | "/live" | "/epg" | "/search" | "/continue" | "/favorites" | "/collections" | "/downloads" | "/upcoming")
+        && url.query().is_none() && url.fragment().is_none()
+}
+
+fn trusted_root(window: &WebviewWindow) -> bool {
+    window.url().is_ok_and(|url| trusted_root_page(window.label(), &url))
+}
+
 fn trusted(window: &WebviewWindow) -> bool {
     window
         .url()
@@ -120,6 +160,7 @@ pub(crate) struct Pending {
     slot: Mutex<Option<(String, oneshot::Sender<Reply>)>>,
     play: Mutex<Option<PlayPermit>>,
     playback: bool,
+    navigation: Mutex<Option<String>>,
     start: Mutex<Option<(String, Instant)>>,
 }
 
@@ -206,7 +247,12 @@ pub(crate) fn panda_movie_reply(
         if !p.accepted { *start = None; }
         return p.accepted;
     }
-    trusted(&window) && window.state::<Pending>().complete(&request_id, reply)
+    let pending = window.state::<Pending>();
+    if pending.navigation.lock().is_ok_and(|id| id.as_deref() == Some(request_id.as_str())) {
+        return trusted_root(&window) && matches!(reply, Reply::Ready {} | Reply::Pending {} | Reply::Unavailable {})
+            && pending.complete(&request_id, reply);
+    }
+    trusted(&window) && pending.complete(&request_id, reply)
 }
 
 #[tauri::command(async)]
@@ -241,14 +287,18 @@ pub(crate) fn panda_movie_prepare_tv(window: WebviewWindow, request_id: String) 
 }
 
 async fn ask_page(app: &AppHandle, message: Message) -> Option<Reply> {
-    let window = app.get_webview_window("main").filter(trusted)?;
+    let navigation = matches!(message.request, Request::Movies {});
+    let window = app.get_webview_window("main").filter(|w| if navigation { trusted_root(w) } else { trusted(w) })?;
+    #[cfg(windows)]
+    if navigation && app.state::<crate::player::NativePlayerManager>().occupied() { return None; }
+    *app.state::<Pending>().navigation.lock().ok()? = navigation.then(|| message.request_id.clone());
     let (send, receive) = oneshot::channel();
     *app.state::<Pending>().slot.lock().ok()? = Some((message.request_id.clone(), send));
     *app.state::<Pending>().play.lock().ok()? = matches!(message.request, Request::Play { .. }).then(|| PlayPermit {
         id: message.request_id.clone(), deadline: Instant::now() + Duration::from_millis(2500), claimed: false, prepared: false, accepted: false,
     });
     window
-        .emit_to(EventTarget::webview_window("main"), "panda-movies", message)
+        .emit_to(EventTarget::webview_window("main"), if navigation { "panda-movies-navigation" } else { "panda-movies" }, message)
         .ok()?;
     receive.await.ok()
 }
@@ -267,7 +317,9 @@ fn authenticate(key: &hmac::Key, handshake: &[u8; 36], frame: &[u8]) -> Option<R
     hmac::verify(key, &signed_part(b'Q', handshake, body), tag).ok()?;
     let request = serde_json::from_slice(body).ok()?;
     match &request {
-        Request::Search { query } | Request::Searchplay { query } if valid_text(query, 2, 80) => Some(request),
+        Request::Movies {} => Some(request),
+        Request::Page { id, query, page } if hex(id, 32) && valid_text(query, 2, 80) && *page < 20_000 => Some(request),
+        Request::Search { query } | Request::Searchplay { query } | Request::Searchpage { query } | Request::Searchplaypage { query } if valid_text(query, 2, 80) => Some(request),
         Request::Select { id } | Request::Play { id } if hex(id, 32) => Some(request),
         _ => None,
     }
@@ -297,6 +349,7 @@ async fn serve(app: &AppHandle, key: &hmac::Key, mut stream: TcpStream) -> Optio
     if !app.state::<Pending>().playback {
         request = match request {
             Request::Searchplay { query } => Request::Search { query },
+            Request::Searchplaypage { query } => Request::Searchpage { query },
             Request::Play { .. } => return None,
             other => other,
         };
@@ -329,6 +382,7 @@ pub(crate) fn start(app: AppHandle, key: hmac::Key) {
                 if let Ok(mut slot) = app.state::<Pending>().slot.lock() {
                     *slot = None;
                 }
+                if let Ok(mut navigation) = app.state::<Pending>().navigation.lock() { *navigation = None; }
                 let abandoned = app.state::<Pending>().play.lock().ok().and_then(|mut play| play.take())
                     .is_some_and(|p| p.prepared && !p.accepted);
                 #[cfg(windows)]
@@ -393,7 +447,7 @@ mod tests {
         assert!(parse(r#"{"op":"play","id":"0123456789abcdef0123456789abcdef","url":"fixture"}"#).is_none());
         let search = parse(r#"{"op":"search","query":"ab"}"#).unwrap();
         let searchplay = parse(r#"{"op":"searchplay","query":"ab"}"#).unwrap();
-        let results = Reply::Results { items: vec![Choice { id: "a".repeat(32), title: "Azul".into(), play: Some(true) }] };
+        let results = Reply::Results { items: vec![Choice { id: "a".repeat(32), title: "Azul".into(), play: Some(true) }], page: None, has_more: None, previous: None, next: None };
         assert!(!search.accepts(&results));
         assert!(searchplay.accepts(&results));
         assert!(!searchplay.accepts(&Reply::Accepted {}));
@@ -478,19 +532,71 @@ mod tests {
         assert!(parse(&format!(r#"{{"op":"search","query":"ab"}}{}"#, " ".repeat(512))).is_none());
         let select = parse(r#"{"op":"select","id":"0123456789abcdef0123456789abcdef"}"#).unwrap();
         assert!(select.accepts(&Reply::Pending {}));
-        assert!(!select.accepts(&Reply::Results { items: vec![] }));
+        assert!(!select.accepts(&Reply::Results { items: vec![], page: None, has_more: None, previous: None, next: None }));
         let search = parse(r#"{"op":"search","query":"ab"}"#).unwrap();
         assert!(!search.accepts(&Reply::Pending {}));
-        assert!(search.accepts(&Reply::Results { items: vec![] }));
+        let legacy = Reply::Results { items: vec![], page: None, has_more: None, previous: None, next: None };
+        assert!(search.accepts(&legacy));
+        assert_eq!(serde_json::to_string(&legacy).unwrap(), r#"{"status":"results","items":[]}"#);
+        let paged = parse(r#"{"op":"searchpage","query":"ab"}"#).unwrap();
+        assert!(!paged.accepts(&legacy));
+        assert!(paged.accepts(&Reply::Results { items: vec![], page: Some(0), has_more: Some(false), previous: None, next: None }));
         let choice = || Choice {
             id: "a".repeat(32),
             title: "Azul".into(),
             play: None,
         };
         assert!(!search.accepts(&Reply::Results {
-            items: (0..6).map(|_| choice()).collect(),
+            items: (0..6).map(|_| choice()).collect(), page: None, has_more: None, previous: None, next: None,
         }));
         assert!(serde_json::from_str::<Reply>(r#"{"status":"pending","url":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn navigation_is_fixed_packaged_idle_route_and_separate_reply() {
+        let parse = |body: &str| authenticate(&test_key(), &handshake(), &frame(body));
+        let movies = parse(r#"{"op":"movies"}"#).unwrap();
+        assert!(movies.accepts(&Reply::Ready {}));
+        assert!(movies.accepts(&Reply::Pending {}));
+        assert!(!movies.accepts(&Reply::Accepted {}));
+        for body in [r#"{"op":"movies","path":"/movies"}"#, r#"{"op":"movies","query":"ab"}"#] {
+            assert!(parse(body).is_none());
+        }
+        for path in ["/", "/movies", "/series", "/favorites"] {
+            assert!(trusted_root_page("main", &url::Url::parse(&format!("http://tauri.localhost{path}")).unwrap()));
+        }
+        for target in ["http://tauri.localhost/settings", "http://tauri.localhost/m3u-editor", "http://tauri.localhost/movies?reset=1", "http://tauri.localhost/movies#unsafe", "http://localhost:5173/"] {
+            assert!(!trusted_root_page("main", &url::Url::parse(target).unwrap()));
+        }
+        assert!(!trusted_root_page("other", &url::Url::parse("http://tauri.localhost/").unwrap()));
+    }
+
+    #[test]
+    fn page_wire_has_bounded_integer_page_exact_schema_and_matching_reply() {
+        let parse = |body: &str| authenticate(&test_key(), &handshake(), &frame(body));
+        for page in ["-1", "20000", "1.5", "true", "\"1\""] {
+            assert!(parse(&format!(r#"{{"op":"page","id":"{}","query":"ab","page":{page}}}"#, "a".repeat(32))).is_none());
+        }
+        let request = parse(&format!(r#"{{"op":"page","id":"{}","query":"ab","page":1}}"#, "a".repeat(32))).unwrap();
+        let mut result = Reply::Results { items: vec![], page: Some(1), has_more: Some(false), previous: Some("b".repeat(32)), next: None };
+        assert!(request.accepts(&result));
+        if let Reply::Results { page, .. } = &mut result { *page = Some(2); }
+        assert!(!request.accepts(&result));
+        assert!(parse(r#"{"op":"page","id":"a","query":"ab","page":1}"#).is_none());
+        assert!(parse(&format!(r#"{{"op":"page","id":"{}","query":"ab","page":1,"url":"x"}}"#, "a".repeat(32))).is_none());
+        assert!(serde_json::from_str::<Reply>(r#"{"status":"results","items":[],"page":-1,"hasMore":false}"#).is_err());
+    }
+
+    #[test]
+    fn results_reject_duplicate_ids_and_inconsistent_navigation() {
+        let search = Request::Searchpage { query: "ab".into() };
+        let mut reply = Reply::Results { items: vec![], page: Some(0), has_more: Some(true), previous: None, next: Some("a".repeat(32)) };
+        assert!(!search.accepts(&reply));
+        if let Reply::Results { items, has_more, next, .. } = &mut reply {
+            *has_more = Some(false); *next = None;
+            for _ in 0..2 { items.push(Choice { id: "b".repeat(32), title: "Azul".into(), play: None }); }
+        }
+        assert!(!search.accepts(&reply));
     }
 
     #[test]

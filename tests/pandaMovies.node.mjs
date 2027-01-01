@@ -47,7 +47,7 @@ function fixture(items = [film()], ack = async () => true, playback) {
   }
   return Object.assign(flow, session, {
     send,
-    search: (query = 'orbita') => send({ op: 'search', query }),
+    search: (query = 'orbita') => send({ op: 'searchpage', query }),
     select: (id) => send({ op: 'select', id }),
   });
 }
@@ -79,7 +79,12 @@ test('the only exported data is a bounded list of display titles and fresh ticke
   const second = await f.search('Órbita');
   assert.notEqual(first.items[0].id, second.items[0].id);
   assert.deepEqual(await f.select(first.items[0].id), denied);
-  assert.deepEqual(await f.search('Outro'), { status: 'results', items: [] });
+  assert.deepEqual(await f.search('Outro'), {
+    status: 'results',
+    items: [],
+    page: 0,
+    hasMore: false,
+  });
   assert.deepEqual(await f.select(second.items[0].id), denied);
 });
 
@@ -215,12 +220,17 @@ test('unknown, extra, malformed or oversized messages fail closed', async () => 
 
 test('exact query, title and view limits are inclusive', async () => {
   const title = 'a'.repeat(96);
-  const f = fixture(Array(20_000).fill(film({ title })));
+  const f = fixture(Array(100_000).fill(film({ title })));
   assert.equal((await f.search('aa')).items[0].title, title);
   assert.equal((await f.search('a'.repeat(80))).items.length, 5);
   f.view.items.push(film());
   assert.deepEqual(await f.search('aa'), denied);
-  assert.deepEqual(await fixture([]).search(), { status: 'results', items: [] });
+  assert.deepEqual(await fixture([]).search(), {
+    status: 'results',
+    items: [],
+    page: 0,
+    hasMore: false,
+  });
 });
 
 test('selection consumes the entire menu and only desktop confirmation opens details', async () => {
@@ -295,4 +305,128 @@ test('a negative, failed or late native acknowledgement never opens a dialog', a
   await choosing;
   assert.equal(f.prompt, null);
   assert.deepEqual(f.opened, []);
+});
+
+test('large catalogue search finds late matching films and still returns at most five', async () => {
+  const filler = film({ title: 'Unrelated' });
+  const f = fixture([
+    ...Array(25_000).fill(filler),
+    ...Array.from({ length: 8 }, (_, i) => film({ id: `match-${i}`, title: `Orbita ${i}` })),
+  ]);
+  const reply = await f.search('orbita');
+  assert.equal(reply.status, 'results');
+  assert.equal(reply.items.length, 5);
+  assert.equal(reply.items[4].title, 'Orbita 4');
+  assert.deepEqual(await f.search('missing'), {
+    status: 'results',
+    items: [],
+    page: 0,
+    hasMore: false,
+  });
+});
+
+test('pagination follows filtered matches, fresh single-use page tickets and exact query/page binding', async () => {
+  const items = Array.from({ length: 12 }, (_, i) => film({ id: String(i), title: 'Orbita ' + i }));
+  const f = fixture(
+    items.flatMap((item) => [film({ categoryId: 'hidden' }), film({ sourceId: 'off' }), item]),
+  );
+  const first = await f.search();
+  assert.equal(first.page, 0);
+  assert.equal(first.hasMore, true);
+  assert.equal(first.previous, undefined);
+  const page = (id, n, query = 'orbita') => f.send({ op: 'page', id, page: n, query });
+  for (const n of [-1, 0, 2, 1.5, 20_000, '1', true])
+    assert.deepEqual(await page(first.next, n), denied);
+  assert.deepEqual(await page(first.next, 1, 'other'), denied);
+  const second = await page(first.next, 1);
+  assert.equal(second.page, 1);
+  assert.deepEqual(
+    second.items.map((i) => i.title),
+    ['Orbita 5', 'Orbita 6', 'Orbita 7', 'Orbita 8', 'Orbita 9'],
+  );
+  assert.equal(second.hasMore, true);
+  assert.deepEqual(await page(first.next, 1), denied);
+  assert.deepEqual(await f.select(first.items[0].id), denied);
+  const last = await page(second.next, 2);
+  assert.deepEqual(
+    last.items.map((i) => i.title),
+    ['Orbita 10', 'Orbita 11'],
+  );
+  assert.equal(last.hasMore, false);
+  assert.equal(last.next, undefined);
+  const back = await page(last.previous, 1);
+  assert.notEqual(back.items[0].id, second.items[0].id);
+  assert.notEqual(back.previous, second.previous);
+  assert.deepEqual(await page(last.previous, 1), denied);
+});
+
+test('page tickets expire, are revoked by selection, search, disposal and source changes', async () => {
+  for (const revoke of [
+    (f) => {
+      f.time = 90_000;
+    },
+    (f) => f.dispose(),
+    (f) => f.search('other'),
+    (f) => f.select(f.first.items[0].id),
+  ]) {
+    const f = fixture(Array.from({ length: 6 }, (_, i) => film({ title: 'Orbita ' + i })));
+    f.first = await f.search();
+    await revoke(f);
+    const result = await f.send({ op: 'page', id: f.first.next, query: 'orbita', page: 1 });
+    assert.ok(result === undefined || result.status === 'unavailable');
+  }
+  const f = fixture(Array(10).fill(film()));
+  const first = await f.search();
+  f.view.sources.clear();
+  const result = await f.send({ op: 'page', id: first.next, query: 'orbita', page: 1 });
+  assert.deepEqual(result.items, []);
+});
+
+test('the sixth eligible match is lookahead only; exact five has no next page', async () => {
+  const f = fixture(Array(5).fill(film()));
+  assert.equal((await f.search()).hasMore, false);
+  let reads = 0;
+  const sixth = film();
+  Object.defineProperty(sixth, 'title', {
+    get() {
+      reads++;
+      return 'Orbita Lookahead';
+    },
+  });
+  f.view.items.push(sixth);
+  f.view.items.push(
+    new Proxy(
+      {},
+      {
+        get() {
+          throw Error('scanned beyond lookahead');
+        },
+      },
+    ),
+  );
+  const result = await f.search();
+  assert.equal(result.hasMore, true);
+  assert.equal(result.items.length, 5);
+  assert.ok(reads > 0);
+  assert.ok(!JSON.stringify(result).includes('Lookahead'));
+});
+
+test('100k no-match scan and final page stay bounded, including long titles', async () => {
+  const f = fixture(Array(100_000).fill(film({ title: 'Unrelated' })));
+  assert.deepEqual(await f.search(), { status: 'results', items: [], page: 0, hasMore: false });
+  f.view.items[99_999] = film({ title: 'Orbita ' + 'A'.repeat(89) });
+  const result = await f.search();
+  assert.equal(result.items.length, 1);
+  assert.equal(result.items[0].title.length, 96);
+  assert.equal(result.hasMore, false);
+});
+
+test('legacy search ops retain their original results schema without page metadata', async () => {
+  const f = fixture();
+  const reply = await f.send({ op: 'search', query: 'orbita' });
+  assert.deepEqual(Object.keys(reply).sort(), ['items', 'status']);
+  assert.deepEqual(Object.keys(await f.send({ op: 'searchplay', query: 'orbita' })).sort(), [
+    'items',
+    'status',
+  ]);
 });

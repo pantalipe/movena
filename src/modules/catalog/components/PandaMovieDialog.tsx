@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useState } from 'react';
+import { markPandaMoviesReady } from '@/shared/lib/pandaMovieReadiness';
 import { desktopApi } from '@/platform/desktop';
 import { tauriApi } from '@/platform/tauri';
 import { ConfirmDialog } from '@/shared/ui/ConfirmDialog';
@@ -30,12 +31,24 @@ export function PandaMovieDialog({
       undefined,
       pandaTvPlayback,
     );
+    let disposed = false;
+    let release: (() => void) | undefined;
     const listener = desktopApi
       .onPandaMovies((message) => {
-        void session.receive(message).catch(() => session.dispose());
+        void session.receive(message).catch(() => {
+          disposed = true;
+          release?.();
+          session.dispose();
+        });
+      })
+      .then((unlisten) => {
+        if (!disposed) release = markPandaMoviesReady();
+        return unlisten;
       })
       .catch(() => undefined);
     return () => {
+      disposed = true;
+      release?.();
       session.dispose();
       void listener.then((unlisten) => unlisten?.());
     };

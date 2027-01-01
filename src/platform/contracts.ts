@@ -11,11 +11,23 @@ export interface DownloadStatusEvent {
 
 export interface PandaMovieMessage {
   requestId: string;
-  request: { op: 'search' | 'searchplay'; query: string } | { op: 'select' | 'play'; id: string };
+  request:
+    | { op: 'movies' }
+    | { op: 'search' | 'searchplay' | 'searchpage' | 'searchplaypage'; query: string }
+    | { op: 'page'; id: string; query: string; page: number }
+    | { op: 'select' | 'play'; id: string };
 }
 
 export type PandaMovieReply =
-  | { status: 'results'; items: { id: string; title: string; play?: true }[] }
+  | {
+      status: 'results';
+      items: { id: string; title: string; play?: true }[];
+      page?: number;
+      hasMore?: boolean;
+      previous?: string;
+      next?: string;
+    }
+  | { status: 'ready' }
   | { status: 'pending' }
   | { status: 'accepted' }
   | { status: 'unavailable' };

@@ -20,7 +20,8 @@ export interface MoviePlayback {
   play: (movie: MediaItem, requestId: string, current: () => boolean) => Promise<boolean>;
 }
 
-const maxMovies = 20_000;
+// Keep processing bounded while covering large real-world VOD catalogues.
+const maxMovies = 100_000;
 const lifetimeMs = 90_000;
 const opaque = (id: string) => typeof id === 'string' && /^[0-9a-f]{32}$/.test(id);
 
@@ -64,6 +65,9 @@ export function createPandaMovies(
   playback?: MoviePlayback,
 ) {
   const choices = new Map<string, MediaItem>();
+  const pages = new Map<string, number>();
+  let searchQuery = '';
+  const token = () => crypto.randomUUID().replaceAll('-', '');
   let expires = 0;
   let pending: string | undefined;
   let closed = false;
@@ -73,35 +77,89 @@ export function createPandaMovies(
     return !closed && now() < expires && view.items.includes(movie) && allowed(view, movie);
   }
 
-  function search(query: string, play: boolean): PandaMovieReply {
+  function search(query: string, play: boolean, page = 0, paginated = true): PandaMovieReply {
     choices.clear();
+    pages.clear();
+    searchQuery = query;
     playMenu = play && !!playback;
-    if (!safeText(query, 2, 80) || view.items.length > maxMovies) return { status: 'unavailable' };
+    if (
+      !safeText(query, 2, 80) ||
+      !Number.isInteger(page) ||
+      page < 0 ||
+      page >= maxMovies / 5 ||
+      view.items.length > maxMovies
+    )
+      return { status: 'unavailable' };
     const needle = fold(query);
     const items = [];
+    let matched = 0;
+    let hasMore = false;
     for (const movie of view.items) {
       if (!allowed(view, movie) || !fold(movie.title).includes(needle)) continue;
-      const id = crypto.randomUUID().replaceAll('-', '');
+      if (matched++ < page * 5) continue;
+      if (items.length === 5) {
+        hasMore = true;
+        break;
+      }
+      const id = token();
       choices.set(id, movie);
       items.push({ id, title: movie.title, ...(playMenu ? { play: true as const } : {}) });
-      if (items.length === 5) break;
     }
     expires = now() + lifetimeMs;
-    return { status: 'results', items };
+    if (!paginated) return { status: 'results', items };
+    const previous = page > 0 ? token() : undefined;
+    const next = hasMore ? token() : undefined;
+    if (previous) pages.set(previous, page - 1);
+    if (next) pages.set(next, page + 1);
+    return {
+      status: 'results',
+      items,
+      page,
+      hasMore,
+      ...(previous ? { previous } : {}),
+      ...(next ? { next } : {}),
+    };
   }
 
   async function receive(message: PandaMovieMessage) {
     if (closed || !opaque(message?.requestId) || Object.keys(message).length !== 2) return;
     const { requestId, request } = message;
+    if (!pending && request?.op === 'page' && Object.keys(request).length === 4) {
+      const target = pages.get(request.id);
+      if (
+        opaque(request.id) &&
+        target !== undefined &&
+        target === request.page &&
+        request.query === searchQuery &&
+        now() < expires
+      ) {
+        await reply(requestId, search(searchQuery, playMenu, target));
+        return;
+      }
+    }
     if (!pending && request && Object.keys(request).length === 2) {
-      if (request.op === 'search' || request.op === 'searchplay') {
-        await reply(requestId, search(request.query, request.op === 'searchplay'));
+      if (
+        request.op === 'search' ||
+        request.op === 'searchplay' ||
+        request.op === 'searchpage' ||
+        request.op === 'searchplaypage'
+      ) {
+        await reply(
+          requestId,
+          search(
+            request.query,
+            request.op === 'searchplay' || request.op === 'searchplaypage',
+            0,
+            request.op === 'searchpage' || request.op === 'searchplaypage',
+          ),
+        );
         return;
       }
       if (request.op === 'play' && opaque(request.id)) {
         const movie = choices.get(request.id);
         if (playMenu && playback && movie) {
           choices.clear();
+          pages.clear();
           if (!current(movie) || playback.busy()) {
             await reply(requestId, { status: 'unavailable' });
             return;
@@ -124,6 +182,7 @@ export function createPandaMovies(
         if (movie && current(movie)) {
           // Claim the entire menu before yielding. A stale native request cannot open a dialog.
           choices.clear();
+          pages.clear();
           pending = ticket;
           const accepted = await reply(requestId, { status: 'pending' }).catch(() => false);
           if (!accepted || !current(movie)) {
@@ -152,6 +211,7 @@ export function createPandaMovies(
     dispose() {
       closed = true;
       choices.clear();
+      pages.clear();
       if (pending) prompt(null);
       pending = undefined;
     },

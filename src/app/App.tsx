@@ -16,6 +16,7 @@ import { AppRoutes } from './router/AppRoutes';
 import { Sidebar } from './shell/Sidebar';
 import { WindowChrome } from './shell/WindowChrome';
 import { useAppearanceSynchronization } from './hooks/useAppearanceSynchronization';
+import { usePandaMoviesNavigation } from './hooks/usePandaMoviesNavigation';
 import { useAppStartup } from './hooks/useAppStartup';
 import { useGlobalShortcuts } from './hooks/useGlobalShortcuts';
 import { useUpdateAnnouncements } from './hooks/useUpdateAnnouncements';
@@ -76,6 +77,7 @@ function AppShell() {
   const { showShortcutHelper, setShowShortcutHelper } = useGlobalShortcuts(navigate);
   const { startupError, isRetryingStartup, retryStartup, showOnboarding, dismissOnboarding } =
     useAppStartup();
+  usePandaMoviesNavigation(!!startupError || isRetryingStartup || showOnboarding);
   const motionPreference = useSettingsStore((state) => state.motionPreference);
   const debugMode = useSettingsStore((state) => state.debugMode);
   const showDebugOverlay = useSettingsStore((state) => state.showDebugOverlay);
