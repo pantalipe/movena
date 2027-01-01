@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import type { PandaMovieReply } from './contracts';
 
 export interface MpvStartOptions {
   /** Frontend-owned identity echoed by every native event for this session. */
@@ -112,6 +113,9 @@ export type MpvPropertyUpdate =
  * Strongly-typed wrapper for all Tauri IPC commands in Movena.
  */
 export const tauriApi = {
+  pandaMovieReply: (requestId: string, reply: PandaMovieReply) =>
+    invoke<boolean>('panda_movie_reply', { requestId, reply }),
+
   /** Spawn or re-initialize native mpv player instance */
   mpvStart: (options: MpvStartOptions) => invoke<void>('mpv_start', { options }),
 

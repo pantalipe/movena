@@ -112,6 +112,19 @@ describe('desktop API gateway', () => {
     expect(pointerHandler).toHaveBeenCalledOnce();
   });
 
+  it('listens for Panda movie requests only on the main webview window', async () => {
+    const receive = vi.fn();
+    const stop = vi.fn();
+    mocks.listen.mockResolvedValueOnce(stop);
+    await expect(desktopApi.onPandaMovies(receive)).resolves.toBe(stop);
+    const [event, handler, options] = mocks.listen.mock.calls[0]!;
+    expect(event).toBe('panda-movies');
+    expect(options).toEqual({ target: { kind: 'WebviewWindow', label: 'main' } });
+    const message = { requestId: 'a'.repeat(32), request: { op: 'search', query: 'Azul' } };
+    handler({ payload: message });
+    expect(receive).toHaveBeenCalledWith(message);
+  });
+
   it('maps updater progress to Movena-owned DTOs', async () => {
     const close = vi.fn().mockResolvedValue(undefined);
     const downloadAndInstall = vi.fn(async (handler: (event: unknown) => void) => {

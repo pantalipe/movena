@@ -6,7 +6,7 @@ import { open, save } from '@tauri-apps/plugin-dialog';
 import { openUrl, revealItemInDir } from '@tauri-apps/plugin-opener';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { check, type DownloadEvent } from '@tauri-apps/plugin-updater';
-import type { DownloadStatusEvent } from './contracts';
+import type { DownloadStatusEvent, PandaMovieMessage } from './contracts';
 
 interface DesktopFileFilter {
   name: string;
@@ -87,6 +87,10 @@ export const desktopApi = {
   onDownloadEvent: (handler: (event: DownloadStatusEvent) => void) =>
     listen<DownloadStatusEvent>('download-event', ({ payload }) => handler(payload)),
   onPointerMoved: (handler: () => void) => listen('pointer-moved', handler),
+  onPandaMovies: (handler: (message: PandaMovieMessage) => void) =>
+    listen<PandaMovieMessage>('panda-movies', ({ payload }) => handler(payload), {
+      target: { kind: 'WebviewWindow', label: 'main' },
+    }),
 
   minimizeWindow: () => getCurrentWindow().minimize(),
   toggleMaximizeWindow: () => getCurrentWindow().toggleMaximize(),

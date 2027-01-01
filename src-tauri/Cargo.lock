@@ -2383,6 +2383,7 @@ dependencies = [
  "quick-xml",
  "raw-window-handle",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "tauri",

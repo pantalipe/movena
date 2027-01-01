@@ -2,12 +2,14 @@ mod app_data;
 mod credentials;
 mod downloads;
 mod metadata;
+mod panda_movies;
 mod platform;
 mod player;
 mod sources;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let panda_key = panda_movies::session_key();
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -24,7 +26,9 @@ pub fn run() {
     builder
         .manage(player::NativePlayerManager::default())
         .manage(downloads::DownloadManager::default())
+        .manage(panda_movies::Pending::default())
         .invoke_handler(tauri::generate_handler![
+            panda_movies::panda_movie_reply,
             platform::commands::player_set_fullscreen,
             platform::commands::player_set_cursor_hidden,
             credentials::xtream::credential_store,
@@ -83,7 +87,10 @@ pub fn run() {
                 }
             }
         })
-        .setup(|_app| {
+        .setup(move |_app| {
+            if let Some(key) = panda_key {
+                panda_movies::start(_app.handle().clone(), key);
+            }
             // Claim the dock icon before any stream can start, and take native
             // fullscreen off the table — see macos_embed.
             #[cfg(target_os = "macos")]

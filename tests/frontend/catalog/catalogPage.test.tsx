@@ -1,10 +1,14 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Film } from 'lucide-react';
 import { BrowserRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { CatalogPage } from '@/modules/catalog/components/CatalogPage';
+import { MoviesPage } from '@/modules/catalog/pages/MoviesPage';
+import * as mediaState from '@/modules/catalog/hooks/useMediaDetailsState';
+import { desktopApi } from '@/platform/desktop';
+import { tauriApi } from '@/platform/tauri';
 import { useAuthStore } from '@/modules/sources/store/useAuthStore';
 import { useSourceStore } from '@/modules/sources/store/useSourceStore';
 import * as catalogApi from '@/modules/catalog/data/useCatalog';
@@ -117,6 +121,81 @@ describe('CatalogPage component', () => {
     expect(screen.getByText(/2 movies/i)).toBeTruthy();
     expect(screen.getByText('The Matrix')).toBeTruthy();
     expect(screen.getByText('The Matrix Reloaded')).toBeTruthy();
+  });
+
+  it('only opens selected movie details after explicit desktop confirmation', async () => {
+    const user = userEvent.setup();
+    const movie: MediaItem = {
+      id: 'local',
+      type: 'vod',
+      title: 'Órbita Azul',
+      posterUrl: '',
+      sourceId: 'src-1',
+      sourceItemId: 'internal',
+      categoryId: 'cat-1',
+    };
+    const details = vi.fn();
+    const genericClick = vi.fn();
+    vi.spyOn(mediaState, 'useMediaDetailState').mockReturnValue({
+      selectedMovie: null,
+      setSelectedMovie: details,
+      handleItemClick: genericClick,
+      handleCloseMovie: vi.fn(),
+    } as any);
+    vi.mocked(enabledSourcesHook.useEnabledSources).mockReturnValue({
+      isAvailable: true,
+      isLoading: false,
+      enabledSourceIds: ['src-1'],
+      xtreamSources: [],
+      m3uSources: [],
+      availableXtreamSources: [],
+      availableM3uSources: [{ id: 'src-1' }],
+      queryScope: 'fixture',
+    } as any);
+    vi.spyOn(catalogApi, 'useCatalogByType').mockReturnValue({
+      data: [movie],
+      isSuccess: true,
+      isFetching: false,
+    } as any);
+    vi.spyOn(categoriesApi, 'useCategories').mockReturnValue({
+      data: [{ category_id: 'cat-1', category_name: 'Fiction' }],
+      isSuccess: true,
+      isFetching: false,
+    } as any);
+    vi.spyOn(categoriesApi, 'useHiddenCategoryIds').mockReturnValue(new Set());
+    vi.spyOn(desktopApi, 'isDesktop').mockReturnValue(true);
+    const unlisten = vi.fn();
+    const subscribe = vi.spyOn(desktopApi, 'onPandaMovies').mockResolvedValue(unlisten);
+    const reply = vi.spyOn(tauriApi, 'pandaMovieReply').mockResolvedValue(true);
+    const page = renderWithProviders(<MoviesPage />);
+
+    async function select() {
+      const receive = subscribe.mock.calls.at(-1)![0];
+      await act(async () => {
+        receive({ requestId: 'a'.repeat(32), request: { op: 'search', query: 'orbita' } });
+      });
+      const results = reply.mock.calls.at(-1)![1];
+      if (results.status !== 'results') throw new Error('Expected synthetic movie results');
+      const id = results.items[0]!.id;
+      await act(async () => {
+        receive({ requestId: 'b'.repeat(32), request: { op: 'select', id } });
+      });
+      expect(screen.getByRole('alertdialog', { name: 'Panda Home Bot' })).toBeTruthy();
+      expect(details).not.toHaveBeenCalled();
+    }
+
+    await select();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Cancel' })),
+    );
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    await select();
+    await user.click(screen.getByRole('button', { name: 'View Details' }));
+    expect(details).toHaveBeenCalledExactlyOnceWith(movie);
+    expect(genericClick).not.toHaveBeenCalled();
+    page.unmount();
+    await waitFor(() => expect(unlisten).toHaveBeenCalled());
   });
 
   it('displays empty state when catalog is empty', async () => {

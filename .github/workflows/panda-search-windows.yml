@@ -1,0 +1,80 @@
+name: Panda Search Windows experimental build
+
+on:
+  push:
+    branches: [ci/panda-search-windows]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: panda-search-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-experimental:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '2'
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Disk and toolchain preflight
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem
+          rustc --version
+          cargo --version
+          node --version
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: node --test tests/pandaMovies.node.mjs
+      - run: npm test -- tests/frontend/catalog/catalogPage.test.tsx tests/frontend/platform/desktopApi.test.ts tests/frontend/platform/ipc.test.ts --pool=threads --maxWorkers=2
+      - name: Restore pinned Windows playback runtime
+        uses: actions/cache@v6
+        with:
+          path: |
+            src-tauri/lib/mpv-dev
+            src-tauri/lib/yt-dlp
+            src-tauri/lib/libmpv-2.dll
+            src-tauri/lib/libmpv.dll.a
+            src-tauri/lib/mpv.dll.a
+            src-tauri/lib/mpv.lib
+            src-tauri/lib/libmpv.lib
+            src-tauri/lib/libmpv-2.lib
+          key: windows-playback-runtime-${{ hashFiles('scripts/ensure-windows-mpv.mjs') }}
+      - run: npm run setup:mpv
+      - name: Native bridge tests
+        shell: pwsh
+        run: |
+          $env:PATH = "$(Resolve-Path 'src-tauri/lib/mpv-dev');$env:PATH"
+          cargo test --locked --manifest-path src-tauri/Cargo.toml panda_movies::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compile isolated Windows application without installer
+        run: npm run tauri -- build --debug --no-bundle --config src-tauri/tauri.panda-test.conf.json
+      - name: Stage experimental binaries and manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path candidate-artifact | Out-Null
+          Copy-Item -LiteralPath src-tauri/target/debug/movena.exe -Destination candidate-artifact/Movena-Panda-Experimental.exe
+          Copy-Item -LiteralPath src-tauri/lib/mpv-dev/libmpv-2.dll -Destination candidate-artifact/libmpv-2.dll
+          $manifest = @(Get-ChildItem candidate-artifact -File | ForEach-Object { [ordered]@{ file=$_.Name; bytes=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() } })
+          $manifest | ConvertTo-Json -Depth 3 | Set-Content candidate-artifact/sha256.json
+          Get-PSDrive -PSProvider FileSystem
+      - uses: actions/upload-artifact@v7
+        with:
+          name: movena-panda-experimental-windows
+          path: candidate-artifact/
+          if-no-files-found: error
+          retention-days: 1

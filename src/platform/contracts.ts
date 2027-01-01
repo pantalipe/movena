@@ -8,3 +8,13 @@ export interface DownloadStatusEvent {
   path?: unknown | undefined;
   error?: unknown | undefined;
 }
+
+export interface PandaMovieMessage {
+  requestId: string;
+  request: { op: 'search'; query: string } | { op: 'select'; id: string };
+}
+
+export type PandaMovieReply =
+  | { status: 'results'; items: { id: string; title: string }[] }
+  | { status: 'pending' }
+  | { status: 'unavailable' };

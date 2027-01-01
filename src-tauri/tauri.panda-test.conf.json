@@ -1,0 +1,9 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "Movena Panda Experimental",
+  "identifier": "com.movena.desktop.pandaexperimental",
+  "bundle": {
+    "active": false,
+    "createUpdaterArtifacts": false
+  }
+}

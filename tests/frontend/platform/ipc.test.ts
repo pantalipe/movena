@@ -36,6 +36,12 @@ describe('typed Tauri IPC wrapper', () => {
   });
 
   it.each([
+    [
+      'pandaMovieReply',
+      ['request-1', { status: 'pending' }],
+      'panda_movie_reply',
+      { requestId: 'request-1', reply: { status: 'pending' } },
+    ],
     ['mpvSeek', [12], 'mpv_seek', { position: 12 }],
     ['mpvSeekRelative', [-10], 'mpv_seek_relative', { seconds: -10 }],
     ['mpvSetVolume', [55], 'mpv_set_volume', { volume: 55 }],
