@@ -12,10 +12,10 @@ export interface DownloadStatusEvent {
 export interface PandaMovieMessage {
   requestId: string;
   request:
-    | { op: 'movies' }
-    | { op: 'search' | 'searchplay' | 'searchpage' | 'searchplaypage'; query: string }
+    | { op: 'movies' | 'series' }
+    | { op: 'search' | 'searchplay' | 'searchpage' | 'searchplaypage' | 'searchseries'; query: string }
     | { op: 'page'; id: string; query: string; page: number }
-    | { op: 'select' | 'play'; id: string };
+    | { op: 'select' | 'play' | 'seriesmenu' | 'seriesplay'; id: string };
 }
 
 export type PandaMovieReply =

@@ -54,6 +54,10 @@ fn valid_text(text: &str, min: usize, max: usize) -> bool {
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 enum Request {
     Movies {},
+    Series {},
+    Searchseries { query: String },
+    Seriesmenu { id: String },
+    Seriesplay { id: String },
     Search { query: String },
     Searchplay { query: String },
     Searchpage { query: String },
@@ -103,9 +107,9 @@ impl Request {
     fn accepts(&self, reply: &Reply) -> bool {
         match (self, reply) {
             (_, Reply::Unavailable {}) | (Self::Select { .. }, Reply::Pending {}) => true,
-            (Self::Play { .. }, Reply::Accepted {}) => true,
-            (Self::Movies {}, Reply::Ready {} | Reply::Pending {}) => true,
-            (Self::Search { .. } | Self::Searchplay { .. } | Self::Searchpage { .. } | Self::Searchplaypage { .. } | Self::Page { .. }, Reply::Results { items, page, has_more, previous, next }) => {
+            (Self::Play { .. } | Self::Seriesplay { .. }, Reply::Accepted {}) => true,
+            (Self::Movies {} | Self::Series {}, Reply::Ready {} | Reply::Pending {}) => true,
+            (Self::Search { .. } | Self::Searchplay { .. } | Self::Searchpage { .. } | Self::Searchplaypage { .. } | Self::Page { .. } | Self::Searchseries { .. } | Self::Seriesmenu { .. }, Reply::Results { items, page, has_more, previous, next }) => {
                 let paginated = matches!(self, Self::Searchpage { .. } | Self::Searchplaypage { .. } | Self::Page { .. });
                 let expected_page = if let Self::Page { page, .. } = self { *page } else { 0 };
                 let metadata = if paginated {
@@ -123,7 +127,7 @@ impl Request {
                     && items
                         .iter()
                         .all(|item| hex(&item.id, 32) && valid_text(&item.title, 1, 96)
-                            && (item.play.is_none() || matches!(self, Self::Searchplay { .. } | Self::Searchplaypage { .. } | Self::Page { .. }) && item.play == Some(true)))
+                            && (item.play.is_none() || matches!(self, Self::Searchplay { .. } | Self::Searchplaypage { .. } | Self::Page { .. } | Self::Seriesmenu { .. }) && item.play == Some(true)))
             }
             _ => false,
         }
@@ -287,12 +291,12 @@ pub(crate) fn panda_movie_prepare_tv(window: WebviewWindow, request_id: String, 
 }
 
 async fn ask_page(app: &AppHandle, message: Message) -> Option<Reply> {
-    let navigation = matches!(message.request, Request::Movies {});
+    let navigation = matches!(message.request, Request::Movies {} | Request::Series {});
     let window = app.get_webview_window("main").filter(|w| if navigation { trusted_root(w) } else { trusted(w) })?;
     *app.state::<Pending>().navigation.lock().ok()? = navigation.then(|| message.request_id.clone());
     let (send, receive) = oneshot::channel();
     *app.state::<Pending>().slot.lock().ok()? = Some((message.request_id.clone(), send));
-    *app.state::<Pending>().play.lock().ok()? = matches!(message.request, Request::Play { .. }).then(|| PlayPermit {
+    *app.state::<Pending>().play.lock().ok()? = matches!(message.request, Request::Play { .. } | Request::Seriesplay { .. }).then(|| PlayPermit {
         id: message.request_id.clone(), deadline: Instant::now() + Duration::from_millis(2500), claimed: false, prepared: false, accepted: false, previous_session: None,
     });
     window
@@ -315,10 +319,10 @@ fn authenticate(key: &hmac::Key, handshake: &[u8; 36], frame: &[u8]) -> Option<R
     hmac::verify(key, &signed_part(b'Q', handshake, body), tag).ok()?;
     let request = serde_json::from_slice(body).ok()?;
     match &request {
-        Request::Movies {} => Some(request),
+        Request::Movies {} | Request::Series {} => Some(request),
         Request::Page { id, query, page } if hex(id, 32) && valid_text(query, 2, 80) && *page < 20_000 => Some(request),
-        Request::Search { query } | Request::Searchplay { query } | Request::Searchpage { query } | Request::Searchplaypage { query } if valid_text(query, 2, 80) => Some(request),
-        Request::Select { id } | Request::Play { id } if hex(id, 32) => Some(request),
+        Request::Search { query } | Request::Searchplay { query } | Request::Searchpage { query } | Request::Searchplaypage { query } | Request::Searchseries { query } if valid_text(query, 2, 80) => Some(request),
+        Request::Select { id } | Request::Play { id } | Request::Seriesmenu { id } | Request::Seriesplay { id } if hex(id, 32) => Some(request),
         _ => None,
     }
 }
@@ -348,7 +352,7 @@ async fn serve(app: &AppHandle, key: &hmac::Key, mut stream: TcpStream) -> Optio
         request = match request {
             Request::Searchplay { query } => Request::Search { query },
             Request::Searchplaypage { query } => Request::Searchpage { query },
-            Request::Play { .. } => return None,
+            Request::Play { .. } | Request::Series {} | Request::Searchseries { .. } | Request::Seriesmenu { .. } | Request::Seriesplay { .. } => return None,
             other => other,
         };
     }
@@ -449,6 +453,26 @@ mod tests {
         assert!(!search.accepts(&results));
         assert!(searchplay.accepts(&results));
         assert!(!searchplay.accepts(&Reply::Accepted {}));
+    }
+
+    #[test]
+    fn panda_series_contract_only_explicit_play_can_accept() {
+        let parse = |body: &str| authenticate(&test_key(), &handshake(), &frame(body));
+        let readiness = parse(r#"{"op":"series"}"#).unwrap();
+        assert!(readiness.accepts(&Reply::Ready {}));
+        assert!(!readiness.accepts(&Reply::Accepted {}));
+        let search = parse(r#"{"op":"searchseries","query":"Azul"}"#).unwrap();
+        let menu = parse(r#"{"op":"seriesmenu","id":"0123456789abcdef0123456789abcdef"}"#).unwrap();
+        let play = parse(r#"{"op":"seriesplay","id":"0123456789abcdef0123456789abcdef"}"#).unwrap();
+        let results = Reply::Results { items: vec![Choice { id: "a".repeat(32), title: "T1 E2".into(), play: Some(true) }], page: None, has_more: None, previous: None, next: None };
+        assert!(!search.accepts(&results));
+        assert!(menu.accepts(&results));
+        assert!(!menu.accepts(&Reply::Accepted {}));
+        assert!(play.accepts(&Reply::Accepted {}));
+        assert!(!play.accepts(&results));
+        assert!(parse(r#"{"op":"seriesplay","id":"0123456789abcdef0123456789abcdef","url":"private"}"#).is_none());
+        assert!(parse(r#"{"op":"seriesmenu","id":"raw-provider-id"}"#).is_none());
+        assert!(parse(r#"{"op":"searchseries","query":"https://example.test"}"#).is_none());
     }
 
     fn handshake() -> [u8; 36] {

@@ -22,6 +22,7 @@ import { useGlobalShortcuts } from './hooks/useGlobalShortcuts';
 import { useUpdateAnnouncements } from './hooks/useUpdateAnnouncements';
 import styles from './shell/AppLayout.module.css';
 
+const PandaGlobalSeries = lazy(() => import('@/modules/catalog/components/PandaGlobalSeries').then(module => ({ default: module.PandaGlobalSeries })));
 const PandaGlobalMovies = lazy(() => import('@/modules/catalog/components/PandaGlobalMovies').then(module => ({ default: module.PandaGlobalMovies })));
 
 const PlayerShell = lazy(() =>
@@ -147,7 +148,8 @@ function AppShell() {
         </Suspense>
       )}
       {sharedSurfaces}
-      {pandaRequested && <Suspense fallback={null}><PandaGlobalMovies blocked={isRetryingStartup || showOnboarding} /></Suspense>}
+      {pandaRequested.series && <Suspense fallback={null}><PandaGlobalSeries blocked={isRetryingStartup || showOnboarding} /></Suspense>}
+      {pandaRequested.movies && <Suspense fallback={null}><PandaGlobalMovies blocked={isRetryingStartup || showOnboarding} /></Suspense>}
       {debugMode && showDebugOverlay && (
         <Suspense fallback={null}>
           <DebugOverlay />

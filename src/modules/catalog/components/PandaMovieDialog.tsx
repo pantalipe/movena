@@ -37,6 +37,7 @@ export function PandaMovieDialog({
     let release: (() => void) | undefined;
     const listener = desktopApi
       .onPandaMovies((message) => {
+        if (message.request?.op === 'searchseries' || message.request?.op === 'seriesmenu' || message.request?.op === 'seriesplay' || message.request?.op === 'series') return;
         if (allowRequest && !allowRequest(message.request?.op)) {
           void tauriApi.pandaMovieReply(message.requestId, { status: 'unavailable' }).catch(() => undefined);
           return;

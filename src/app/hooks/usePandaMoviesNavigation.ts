@@ -4,7 +4,7 @@ import { desktopApi } from '@/platform/desktop';
 import { tauriApi } from '@/platform/tauri';
 import { useSourceStore } from '@/modules/sources/public/store/useSourceStore';
 import { useAuthStore } from '@/modules/sources/public/store/useAuthStore';
-import { pandaMoviesReady } from '@/shared/lib/pandaMovieReadiness';
+import { pandaMoviesReady, pandaSeriesReady } from '@/shared/lib/pandaMovieReadiness';
 
 const safePages = new Set([
   '/',
@@ -23,7 +23,7 @@ const safePages = new Set([
 /** Requests the shared catalogue lazily, without changing routes or playback. */
 export function usePandaMoviesNavigation(blocked: boolean) {
   const location = useLocation();
-  const [requested, setRequested] = useState(false);
+  const [requested, setRequested] = useState({ movies: false, series: false });
   const state = useRef({ location, blocked });
   useLayoutEffect(() => {
     state.current = { location, blocked };
@@ -46,7 +46,7 @@ export function usePandaMoviesNavigation(blocked: boolean) {
           !/^[a-f0-9]{32}$/.test(message?.requestId) ||
           Object.keys(message).length !== 2 ||
           !message.request ||
-          message.request.op !== 'movies' ||
+          (message.request.op !== 'movies' && message.request.op !== 'series') ||
           Object.keys(message.request).length !== 1
         )
           return;
@@ -65,8 +65,9 @@ export function usePandaMoviesNavigation(blocked: boolean) {
         if (!unavailable && !failed) {
           status = 'pending';
           if (!initializing) {
-            setRequested(true);
-            if (pandaMoviesReady()) status = 'ready';
+            const kind = message.request.op;
+            setRequested(prev => prev[kind] ? prev : { ...prev, [kind]: true });
+            if (kind === 'movies' ? pandaMoviesReady() : pandaSeriesReady()) status = 'ready';
           }
         }
         void tauriApi.pandaMovieReply(message.requestId, { status }).catch(() => undefined);

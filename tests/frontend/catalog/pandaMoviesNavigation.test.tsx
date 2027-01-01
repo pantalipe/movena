@@ -54,7 +54,7 @@ function Root({ blocked = false, catalogue = false }: { blocked?: boolean; catal
   return (
     <>
       <span data-testid="path">{location.pathname}</span>
-      {catalogue && requested && (
+      {catalogue && requested.movies && (
         <PandaMovieDialog
           items={[]}
           sources={new Set()}
