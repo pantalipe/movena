@@ -49,12 +49,12 @@ vi.mock('@/modules/catalog/lib/pandaTvPlayback', () => ({
 }));
 
 function Root({ blocked = false, catalogue = false }: { blocked?: boolean; catalogue?: boolean }) {
-  usePandaMoviesNavigation(blocked);
+  const requested = usePandaMoviesNavigation(blocked);
   const location = useLocation();
   return (
     <>
       <span data-testid="path">{location.pathname}</span>
-      {catalogue && location.pathname === '/movies' && (
+      {catalogue && requested && (
         <PandaMovieDialog
           items={[]}
           sources={new Set()}
@@ -92,12 +92,12 @@ beforeEach(() => {
   f.reply.mockResolvedValue(true);
 });
 
-it('does nothing on normal startup; authenticated fixed navigation waits for committed Movies listener', async () => {
+it('does nothing on normal startup; authenticated request waits for global catalogue without navigation', async () => {
   const view = mount('/', false, true);
   expect(screen.getByTestId('path').textContent).toBe('/');
   expect(f.reply).not.toHaveBeenCalled();
   expect(await request()).toEqual({ status: 'pending' });
-  expect(screen.getByTestId('path').textContent).toBe('/movies');
+  expect(screen.getByTestId('path').textContent).toBe('/');
   expect(f.movies).toBeTypeOf('function');
   expect(await request()).toEqual({ status: 'ready' });
   view.unmount();
@@ -106,12 +106,14 @@ it('does nothing on normal startup; authenticated fixed navigation waits for com
   expect(f.unmovies).toHaveBeenCalledOnce();
 });
 
-it('resets the saved Movies category and waits for committed all-category listener', async () => {
-  mount('/movies', false, true);
+it('searches from another route during playback without changing category or route', async () => {
+  mount('/series', false, true);
   f.category = 'other-category';
+  f.player.activeStream = { id: 'current' };
   expect(await request()).toEqual({ status: 'pending' });
-  expect(f.setSelectedCategory).toHaveBeenCalledExactlyOnceWith('vod', null);
+  expect(f.setSelectedCategory).not.toHaveBeenCalled();
   expect(await request()).toEqual({ status: 'ready' });
+  expect(screen.getByTestId('path').textContent).toBe('/series');
 });
 
 it('Movies without loaded catalogue remains pending, including while sources initialize', async () => {
@@ -124,7 +126,7 @@ it('Movies without loaded catalogue remains pending, including while sources ini
   expect(screen.getByTestId('path').textContent).toBe('/');
 });
 
-it('never navigates during playback, startup failure, modal workflows or unsafe routes', async () => {
+it('fails closed on startup failure and unsafe routes, even though read-only queries do not change local workflows', async () => {
   for (const path of [
     '/settings',
     '/m3u-editor/source',
@@ -141,7 +143,7 @@ it('never navigates during playback, startup failure, modal workflows or unsafe 
   blocked.unmount();
   const view = mount('/series');
   f.player.activeStream = {};
-  expect(await request()).toEqual({ status: 'unavailable' });
+  expect(await request()).toEqual({ status: 'pending' });
   f.player.activeStream = null;
   f.auth.initializationError = 'synthetic';
   expect(await request()).toEqual({ status: 'unavailable' });
@@ -149,7 +151,7 @@ it('never navigates during playback, startup failure, modal workflows or unsafe 
   const dialog = document.createElement('div');
   dialog.setAttribute('role', 'dialog');
   document.body.append(dialog);
-  expect(await request()).toEqual({ status: 'unavailable' });
+  expect(await request()).toEqual({ status: 'pending' });
   dialog.remove();
   expect(screen.getByTestId('path').textContent).toBe('/series');
   view.unmount();
@@ -157,10 +159,10 @@ it('never navigates during playback, startup failure, modal workflows or unsafe 
 
 it('rechecks current player state, shutdown and unmount before processing events', async () => {
   const view = mount('/movies', false, true);
-  await act(async () => {});
+  expect(await request()).toEqual({ status: 'pending' });
   expect(await request()).toEqual({ status: 'ready' });
   f.player.activeStream = {};
-  expect(await request()).toEqual({ status: 'unavailable' });
+  expect(await request()).toEqual({ status: 'ready' });
   f.player.activeStream = null;
   window.dispatchEvent(new Event('pagehide'));
   expect(await request()).toEqual({ status: 'unavailable' });

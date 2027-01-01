@@ -114,8 +114,8 @@ export type MpvPropertyUpdate =
  * Strongly-typed wrapper for all Tauri IPC commands in Movena.
  */
 export const tauriApi = {
-  pandaMoviePrepareTv: (requestId: string) =>
-    invoke<boolean>('panda_movie_prepare_tv', { requestId }),
+  pandaMoviePrepareTv: (requestId: string, previousSessionId: string | null) =>
+    invoke<boolean>('panda_movie_prepare_tv', { requestId, previousSessionId }),
   pandaMovieReply: (requestId: string, reply: PandaMovieReply) =>
     invoke<boolean>('panda_movie_reply', { requestId, reply }),
 

@@ -25,7 +25,6 @@ export function MoviesPage() {
         emptyDescription="There are no movie titles available in this category."
         noSourceDescription="Connect an Xtream account or add an M3U playlist in Settings to view movies."
         onItemClick={handleItemClick}
-        onPandaDetails={selectedMovie ? undefined : setSelectedMovie}
       />
 
       <MediaDetailsDialogs selectedMovie={selectedMovie} onCloseMovie={handleCloseMovie} />

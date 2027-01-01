@@ -8,8 +8,16 @@ import { notify } from '@/shared/notifications/useNotificationStore';
 import type { MediaItem } from '../model/media';
 
 export const pandaTvPlayback = {
-  busy: () => !!usePlayerStore.getState().activeStream,
+  busy: () => {
+    const p = usePlayerStore.getState();
+    return p.isRecording || (!!p.activeStream && !p.sessionId);
+  },
   async play(movie: MediaItem, requestId: string, current: () => boolean): Promise<boolean> {
+    const previous = usePlayerStore.getState();
+    const previousStream = previous.activeStream;
+    const priorSessionId = previous.sessionId;
+    const previousSessionId = previousStream ? priorSessionId : null;
+    if (previousStream && String(previousStream.id) === String(movie.id)) return false;
     const source = movie.sourceId;
     const id = movie.sourceItemId;
     const runtime = source ? useSourceStore.getState().runtimes[source] : undefined;
@@ -19,6 +27,8 @@ export const pandaTvPlayback = {
       current() &&
       enabled() &&
       !pandaTvPlayback.busy() &&
+      usePlayerStore.getState().activeStream === previousStream &&
+      usePlayerStore.getState().sessionId === priorSessionId &&
       (source?.startsWith('m3u-')
         ? useSourceStore.getState().runtimes[source] === runtime
         : !!source && getXtreamCredentials(source) === credentials);
@@ -45,11 +55,10 @@ export const pandaTvPlayback = {
       } else return false;
       const stream = playableFromMediaItem(resolved, null);
       if (!stream || !ready()) return false;
-      if (!(await tauriApi.pandaMoviePrepareTv(requestId)) || !ready()) return false;
+      if (!(await tauriApi.pandaMoviePrepareTv(requestId, previousSessionId)) || !ready()) return false;
       // Native reply revalidates target bounds and the live, single-use request.
       if (!(await tauriApi.pandaMovieReply(requestId, { status: 'accepted' }))) return false;
       const player = usePlayerStore.getState();
-      player.setIsFullscreen(true);
       if (!ready()) {
         notify.error(
           'Play on TV failed',
@@ -60,6 +69,7 @@ export const pandaTvPlayback = {
         );
         return true; // Already accepted, never send a second response or retry.
       }
+      player.setIsFullscreen(true);
       player.playStream({ ...stream, pandaTvRequestId: requestId });
       return true;
     } catch {

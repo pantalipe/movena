@@ -8,7 +8,7 @@ import type { MediaItem } from '@/modules/catalog/model/media';
 const f = vi.hoisted(() => ({
   source: { enabledSourceIds: ['m3u-test'], runtimes: {} as Record<string, unknown> },
   credentials: null as object | null,
-  player: { activeStream: null as unknown, setIsFullscreen: vi.fn(), playStream: vi.fn() },
+  player: { activeStream: null as { id: string } | null, sessionId: null as string | null, isRecording: false, setIsFullscreen: vi.fn(), playStream: vi.fn() },
   prepare: vi.fn(),
   reply: vi.fn(),
   details: vi.fn(),
@@ -66,6 +66,8 @@ beforeEach(() => {
   };
   f.credentials = null;
   f.player.activeStream = null;
+  f.player.sessionId = null;
+  f.player.isRecording = false;
   f.receive = null;
   f.prepare.mockResolvedValue(true);
   f.reply.mockResolvedValue(true);
@@ -106,7 +108,7 @@ it('routes Movies listener -> fresh play choice -> native prep -> accepted -> pu
     f.receive!({ requestId, request: { op: 'play', id: results.items[0].id } });
   });
   expect(order).toEqual(['prepare', 'accepted', 'model']);
-  expect(f.prepare).toHaveBeenCalledWith(requestId);
+  expect(f.prepare).toHaveBeenCalledWith(requestId, null);
   expect(f.player.setIsFullscreen).toHaveBeenCalledWith(true);
   expect(f.player.playStream).toHaveBeenCalledWith(
     expect.objectContaining({
@@ -136,7 +138,7 @@ it.each(['busy', 'stale', 'disabled', 'missing', 'unknown', 'credentials'])(
   'rejects %s before native placement',
   async (mode) => {
     let item = movie;
-    if (mode === 'busy') f.player.activeStream = {};
+    if (mode === 'busy') f.player.activeStream = { id: "other" };
     if (mode === 'disabled') f.source.enabledSourceIds = [];
     if (mode === 'missing') f.source.runtimes = {};
     if (mode === 'unknown') {
@@ -171,7 +173,7 @@ it.each(['stale', 'busy', 'disabled', 'source replaced'])(
     let current = true;
     f.prepare.mockImplementation(async () => {
       if (mode === 'stale') current = false;
-      if (mode === 'busy') f.player.activeStream = {};
+      if (mode === 'busy') f.player.activeStream = { id: "other" };
       if (mode === 'disabled') f.source.enabledSourceIds = [];
       if (mode === 'source replaced') f.source.runtimes = {};
       return true;
@@ -194,3 +196,21 @@ it('rejects changed Xtream credentials after detail resolution', async () => {
   ).toBe(false);
   expect(f.prepare).not.toHaveBeenCalled();
 });
+
+ it('replaces only a known, unchanged session when the user explicitly selects another movie', async () => {
+  f.player.activeStream = { id: 'current' };
+  f.player.sessionId = 'old-session';
+  expect(await pandaTvPlayback.play(movie, requestId, () => true)).toBe(true);
+  expect(f.prepare).toHaveBeenCalledWith(requestId, 'old-session');
+  expect(f.player.playStream).toHaveBeenCalledOnce();
+ });
+ it('refuses a changed prior session or active recording', async () => {
+  f.player.activeStream = { id: 'current' };
+  f.player.sessionId = 'old-session';
+  f.prepare.mockImplementation(async () => { f.player.sessionId = 'new-session'; return true; });
+  expect(await pandaTvPlayback.play(movie, requestId, () => true)).toBe(false);
+  expect(f.reply).not.toHaveBeenCalled();
+  expect(f.player.playStream).not.toHaveBeenCalled();
+  f.player.isRecording = true;
+  expect(await pandaTvPlayback.play(movie, requestId, () => true)).toBe(false);
+ });

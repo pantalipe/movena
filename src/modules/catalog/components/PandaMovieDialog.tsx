@@ -9,6 +9,7 @@ import { pandaTvPlayback } from '../lib/pandaTvPlayback';
 
 interface PandaMovieDialogProps extends MovieCatalogue {
   onDetails: (movie: MediaItem) => void;
+  allowRequest?: (op: string) => boolean;
 }
 
 export function PandaMovieDialog({
@@ -17,6 +18,7 @@ export function PandaMovieDialog({
   categories,
   hidden,
   onDetails,
+  allowRequest,
 }: PandaMovieDialogProps) {
   const [prompt, setPrompt] = useState<MoviePrompt | null>(null);
 
@@ -35,6 +37,10 @@ export function PandaMovieDialog({
     let release: (() => void) | undefined;
     const listener = desktopApi
       .onPandaMovies((message) => {
+        if (allowRequest && !allowRequest(message.request?.op)) {
+          void tauriApi.pandaMovieReply(message.requestId, { status: 'unavailable' }).catch(() => undefined);
+          return;
+        }
         void session.receive(message).catch(() => {
           disposed = true;
           release?.();
@@ -52,7 +58,7 @@ export function PandaMovieDialog({
       session.dispose();
       void listener.then((unlisten) => unlisten?.());
     };
-  }, [items, sources, categories, hidden, onDetails]);
+  }, [items, sources, categories, hidden, onDetails, allowRequest]);
 
   useEffect(() => {
     if (!prompt) return;

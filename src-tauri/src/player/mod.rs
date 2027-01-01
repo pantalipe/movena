@@ -48,6 +48,13 @@ unsafe impl Send for NativePlayerManager {}
 unsafe impl Sync for NativePlayerManager {}
 
 impl NativePlayerManager {
+    pub(crate) fn matches_session(&self, expected: Option<&str>) -> bool {
+        match expected {
+            None => !self.occupied(),
+            Some(id) => self.occupied() && self.session_id.lock().is_ok_and(|current| current.as_deref() == Some(id)),
+        }
+    }
+
     pub(crate) fn occupied(&self) -> bool {
         self.handle.lock().map_or(true, |handle| handle.is_some())
             || self.alive.load(Ordering::SeqCst)
@@ -333,10 +340,10 @@ pub fn mpv_start(
     let http_options = build_http_options(http_headers)?;
     let _lifecycle = state.lifecycle.lock().map_err(|e| e.to_string())?;
 
-    // A TV request cannot replace a local player. Recheck HWND bounds at the
-    // native start entrypoint, after React effects and before stop/load.
+    // A TV request may replace only the exact session explicitly selected at
+    // preparation. Recheck authorization and HWND under the lifecycle lock.
     if let Some(id) = panda_tv_request_id.as_deref() {
-        if state.occupied() || !crate::panda_movies::consume_tv_start(&app, id) {
+        if !crate::panda_movies::consume_tv_start(&app, id) {
             return Err("Play on TV authorization expired or target unavailable".into());
         }
     }
@@ -1259,3 +1266,21 @@ pub fn mpv_set_property(
 mod diagnostics;
 mod options;
 mod property;
+
+#[cfg(test)]
+mod panda_session_tests {
+    use super::*;
+    #[test]
+    fn panda_replacement_requires_exact_occupied_session() {
+        let state = NativePlayerManager::default();
+        assert!(state.matches_session(None));
+        assert!(!state.matches_session(Some("previous")));
+        state.alive.store(true, Ordering::SeqCst);
+        *state.session_id.lock().unwrap() = Some("previous".into());
+        assert!(state.matches_session(Some("previous")));
+        assert!(!state.matches_session(Some("different")));
+        assert!(!state.matches_session(None));
+        state.alive.store(false, Ordering::SeqCst);
+        assert!(!state.matches_session(Some("previous")));
+    }
+}

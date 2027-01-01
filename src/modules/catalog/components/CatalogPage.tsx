@@ -2,7 +2,6 @@ import { useMemo, useState, useEffect } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { VirtualizedGrid } from './VirtualizedGrid';
-import { PandaMovieDialog } from './PandaMovieDialog';
 import type { MediaItem } from '../model/media';
 import { CategorySidebar } from './CategorySidebar';
 import { GridSkeleton } from '@/shared/ui/Skeleton';
@@ -39,7 +38,6 @@ export interface CatalogPageProps {
   noSourceDescription: string;
   onItemClick: (item: MediaItem) => void;
   onViewDetails?: ((item: MediaItem) => void) | undefined;
-  onPandaDetails?: ((item: MediaItem) => void) | undefined;
   isLiveTv?: boolean | undefined;
 }
 
@@ -52,7 +50,6 @@ export function CatalogPage({
   noSourceDescription,
   onItemClick,
   onViewDetails,
-  onPandaDetails,
   isLiveTv = false,
 }: CatalogPageProps) {
   const { t, tn, number } = useI18n();
@@ -77,7 +74,6 @@ export function CatalogPage({
 
   const {
     data: allItems = [],
-    isSuccess: catalogReady,
     isLoading,
     isError,
     error,
@@ -87,7 +83,6 @@ export function CatalogPage({
 
   const {
     data: categories = [],
-    isSuccess: categoriesReady,
     isError: isCategoriesError,
     error: categoriesError,
     isFetching: areCategoriesFetching,
@@ -95,15 +90,6 @@ export function CatalogPage({
   } = useCategories(type);
 
   const hiddenCategoryIds = useHiddenCategoryIds(type);
-  const availableIds = useMemo(
-    () =>
-      new Set(
-        [...sources.availableXtreamSources, ...sources.availableM3uSources].map(
-          (source) => source.id,
-        ),
-      ),
-    [sources],
-  );
   const favorites = useLibraryStore((s) => s.favorites);
 
   const categoryNameMap = useMemo(() => {
@@ -210,24 +196,6 @@ export function CatalogPage({
 
   return (
     <div className={`${styles.page} ${styles.catalogLayout}`}>
-      {type === 'vod' &&
-        onPandaDetails &&
-        sources.isAvailable &&
-        !sources.isLoading &&
-        activeCategoryId === null &&
-        catalogReady &&
-        categoriesReady &&
-        (!isFetching || allItems.length > 0) &&
-        (!areCategoriesFetching || categories.length > 0) && (
-          <PandaMovieDialog
-            key={sources.queryScope}
-            items={allItems}
-            sources={availableIds}
-            categories={categoryNameMap}
-            hidden={hiddenCategoryIds}
-            onDetails={onPandaDetails}
-          />
-        )}
       <CategorySidebar
         type={type}
         activeCategoryId={activeCategoryId}

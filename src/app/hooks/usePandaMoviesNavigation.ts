@@ -1,12 +1,10 @@
-import { useEffect, useLayoutEffect, useRef } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 import { desktopApi } from '@/platform/desktop';
 import { tauriApi } from '@/platform/tauri';
-import { usePlayerStore } from '@/modules/playback/public/store/usePlayerStore';
 import { useSourceStore } from '@/modules/sources/public/store/useSourceStore';
 import { useAuthStore } from '@/modules/sources/public/store/useAuthStore';
 import { pandaMoviesReady } from '@/shared/lib/pandaMovieReadiness';
-import { useSettingsStore } from '@/modules/settings/public/store/useSettingsStore';
 
 const safePages = new Set([
   '/',
@@ -22,14 +20,14 @@ const safePages = new Set([
   '/upcoming',
 ]);
 
-/** Authenticated Movies navigation selects all visible categories; never interrupts a local workflow. */
+/** Requests the shared catalogue lazily, without changing routes or playback. */
 export function usePandaMoviesNavigation(blocked: boolean) {
   const location = useLocation();
-  const navigate = useNavigate();
-  const state = useRef({ location, blocked, navigate });
+  const [requested, setRequested] = useState(false);
+  const state = useRef({ location, blocked });
   useLayoutEffect(() => {
-    state.current = { location, blocked, navigate };
-  }, [location, blocked, navigate]);
+    state.current = { location, blocked };
+  }, [location, blocked]);
   useEffect(() => {
     if (!desktopApi.isDesktop()) return;
     let disposed = false;
@@ -60,20 +58,15 @@ export function usePandaMoviesNavigation(blocked: boolean) {
           unsafe ||
           !safePages.has(page.pathname) ||
           !!page.search ||
-          !!page.hash ||
-          !!usePlayerStore.getState().activeStream ||
-          !!document.querySelector('[role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+          !!page.hash;
         const initializing = source.isInitializing || auth.isInitializing;
         const failed = source.initializationError || auth.initializationError;
         let status: 'ready' | 'pending' | 'unavailable' = 'unavailable';
         if (!unavailable && !failed) {
           status = 'pending';
           if (!initializing) {
-            const settings = useSettingsStore.getState();
-            const resetCategory = settings.selectedCategoryIds.vod !== null;
-            if (resetCategory) settings.setSelectedCategory('vod', null);
-            if (page.pathname !== '/movies') void state.current.navigate('/movies');
-            else if (!resetCategory && pandaMoviesReady()) status = 'ready';
+            setRequested(true);
+            if (pandaMoviesReady()) status = 'ready';
           }
         }
         void tauriApi.pandaMovieReply(message.requestId, { status }).catch(() => undefined);
@@ -86,4 +79,5 @@ export function usePandaMoviesNavigation(blocked: boolean) {
       void listener.then((unlisten) => unlisten?.());
     };
   }, []);
+  return requested;
 }

@@ -5,7 +5,7 @@ import { Film } from 'lucide-react';
 import { BrowserRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { CatalogPage } from '@/modules/catalog/components/CatalogPage';
-import { MoviesPage } from '@/modules/catalog/pages/MoviesPage';
+import { PandaGlobalMovies } from '@/modules/catalog/components/PandaGlobalMovies';
 import * as mediaState from '@/modules/catalog/hooks/useMediaDetailsState';
 import { desktopApi } from '@/platform/desktop';
 import { tauriApi } from '@/platform/tauri';
@@ -167,7 +167,7 @@ describe('CatalogPage component', () => {
     const unlisten = vi.fn();
     const subscribe = vi.spyOn(desktopApi, 'onPandaMovies').mockResolvedValue(unlisten);
     const reply = vi.spyOn(tauriApi, 'pandaMovieReply').mockResolvedValue(true);
-    const page = renderWithProviders(<MoviesPage />);
+    const page = renderWithProviders(<PandaGlobalMovies blocked={false} />);
 
     async function select() {
       const receive = subscribe.mock.calls.at(-1)![0];

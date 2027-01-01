@@ -22,6 +22,8 @@ import { useGlobalShortcuts } from './hooks/useGlobalShortcuts';
 import { useUpdateAnnouncements } from './hooks/useUpdateAnnouncements';
 import styles from './shell/AppLayout.module.css';
 
+const PandaGlobalMovies = lazy(() => import('@/modules/catalog/components/PandaGlobalMovies').then(module => ({ default: module.PandaGlobalMovies })));
+
 const PlayerShell = lazy(() =>
   import('@/modules/playback/components/PlayerShell').then((module) => ({
     default: module.PlayerShell,
@@ -77,7 +79,7 @@ function AppShell() {
   const { showShortcutHelper, setShowShortcutHelper } = useGlobalShortcuts(navigate);
   const { startupError, isRetryingStartup, retryStartup, showOnboarding, dismissOnboarding } =
     useAppStartup();
-  usePandaMoviesNavigation(!!startupError || isRetryingStartup || showOnboarding);
+  const pandaRequested = usePandaMoviesNavigation(!!startupError || isRetryingStartup || showOnboarding);
   const motionPreference = useSettingsStore((state) => state.motionPreference);
   const debugMode = useSettingsStore((state) => state.debugMode);
   const showDebugOverlay = useSettingsStore((state) => state.showDebugOverlay);
@@ -145,6 +147,7 @@ function AppShell() {
         </Suspense>
       )}
       {sharedSurfaces}
+      {pandaRequested && <Suspense fallback={null}><PandaGlobalMovies blocked={isRetryingStartup || showOnboarding} /></Suspense>}
       {debugMode && showDebugOverlay && (
         <Suspense fallback={null}>
           <DebugOverlay />

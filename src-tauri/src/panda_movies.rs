@@ -1,4 +1,4 @@
-//! One authenticated question at a time. Only the Movies page knows the catalogue.
+//! One authenticated question at a time. The trusted app root owns the visible catalogue.
 use ring::{
     hmac,
     rand::{SecureRandom, SystemRandom},
@@ -149,11 +149,7 @@ fn trusted_root(window: &WebviewWindow) -> bool {
     window.url().is_ok_and(|url| trusted_root_page(window.label(), &url))
 }
 
-fn trusted(window: &WebviewWindow) -> bool {
-    window
-        .url()
-        .is_ok_and(|url| trusted_page(window.label(), &url))
-}
+fn trusted(window: &WebviewWindow) -> bool { trusted_root(window) }
 
 #[derive(Default)]
 pub(crate) struct Pending {
@@ -161,13 +157,14 @@ pub(crate) struct Pending {
     play: Mutex<Option<PlayPermit>>,
     playback: bool,
     navigation: Mutex<Option<String>>,
-    start: Mutex<Option<(String, Instant)>>,
+    start: Mutex<Option<(String, Instant, Option<String>)>>,
 }
 
 pub(crate) fn consume_tv_start(app: &AppHandle, id: &str) -> bool {
     let pending = app.state::<Pending>();
     if !pending.playback { return false; }
-    let Some(deadline) = pending.take_start(id) else { return false; };
+    let Some((deadline, previous_session)) = pending.take_start(id) else { return false; };
+    if !app.state::<crate::player::NativePlayerManager>().matches_session(previous_session.as_deref()) { return false; }
     let Some(window) = app.get_webview_window("main").filter(trusted) else { return false; };
     #[cfg(windows)]
     return crate::platform::windows::verify_tv(&window).is_ok() && Instant::now() < deadline;
@@ -181,13 +178,14 @@ struct PlayPermit {
     claimed: bool,
     prepared: bool,
     accepted: bool,
+    previous_session: Option<String>,
 }
 
 impl Pending {
-    fn take_start(&self, id: &str) -> Option<Instant> {
+    fn take_start(&self, id: &str) -> Option<(Instant, Option<String>)> {
         let mut start = self.start.lock().ok()?;
-        let (_, deadline) = start.take_if(|(expected, _)| expected.as_str() == id)?;
-        (self.playback && Instant::now() < deadline).then_some(deadline)
+        let (_, deadline, previous_session) = start.take_if(|(expected, _, _)| expected.as_str() == id)?;
+        (self.playback && Instant::now() < deadline).then_some((deadline, previous_session))
     }
     pub(crate) fn configured() -> Self {
         Self { playback: cfg!(windows) && std::env::var("MOVENA_PANDA_PLAYBACK").as_deref() == Ok("1"), ..Self::default() }
@@ -231,8 +229,7 @@ pub(crate) fn panda_movie_reply(
             return false;
         }
         #[cfg(windows)]
-        if crate::platform::windows::verify_tv(&window).is_err()
-            || window.state::<crate::player::NativePlayerManager>().occupied() {
+        if crate::platform::windows::verify_tv(&window).is_err() {
             return false;
         }
         // Publish acceptance under the permit lock before waking the transport.
@@ -240,9 +237,10 @@ pub(crate) fn panda_movie_reply(
         let pending = window.state::<Pending>();
         let Ok(mut permit) = pending.play.lock() else { return false; };
         let Some(p) = permit.as_mut() else { return false; };
-        if p.id != request_id || !p.prepared || Instant::now() >= p.deadline || !pending.live(&request_id) { return false; }
+        if p.id != request_id || !p.prepared || Instant::now() >= p.deadline || !pending.live(&request_id)
+            || !window.state::<crate::player::NativePlayerManager>().matches_session(p.previous_session.as_deref()) { return false; }
         let Ok(mut start) = pending.start.lock() else { return false; };
-        *start = Some((request_id.clone(), p.deadline));
+        *start = Some((request_id.clone(), p.deadline, p.previous_session.clone()));
         p.accepted = pending.complete(&request_id, reply);
         if !p.accepted { *start = None; }
         return p.accepted;
@@ -256,7 +254,8 @@ pub(crate) fn panda_movie_reply(
 }
 
 #[tauri::command(async)]
-pub(crate) fn panda_movie_prepare_tv(window: WebviewWindow, request_id: String) -> bool {
+pub(crate) fn panda_movie_prepare_tv(window: WebviewWindow, request_id: String, previous_session_id: Option<String>) -> bool {
+    if previous_session_id.as_ref().is_some_and(|id| id.is_empty() || id.len() > 128 || !id.is_ascii()) { return false; }
     let pending = window.state::<Pending>();
     if !trusted(&window) || !pending.claim_play(&request_id) { return false; }
     #[cfg(windows)]
@@ -273,8 +272,9 @@ pub(crate) fn panda_movie_prepare_tv(window: WebviewWindow, request_id: String) 
                 let p = permit.as_mut().filter(|p| p.id == request_id)?;
                 if !pending.playback || Instant::now() >= p.deadline || !pending.live(&request_id)
                     || handle.get_webview_window("main").filter(trusted).is_none()
-                    || handle.state::<crate::player::NativePlayerManager>().occupied() { return None; }
+                    || !handle.state::<crate::player::NativePlayerManager>().matches_session(previous_session_id.as_deref()) { return None; }
                 crate::platform::windows::prepare_tv_on_main_thread(&handle).ok()?;
+                p.previous_session = previous_session_id;
                 p.prepared = true;
                 Some(Instant::now() < p.deadline && pending.live(&request_id))
             })().unwrap_or(false);
@@ -289,13 +289,11 @@ pub(crate) fn panda_movie_prepare_tv(window: WebviewWindow, request_id: String) 
 async fn ask_page(app: &AppHandle, message: Message) -> Option<Reply> {
     let navigation = matches!(message.request, Request::Movies {});
     let window = app.get_webview_window("main").filter(|w| if navigation { trusted_root(w) } else { trusted(w) })?;
-    #[cfg(windows)]
-    if navigation && app.state::<crate::player::NativePlayerManager>().occupied() { return None; }
     *app.state::<Pending>().navigation.lock().ok()? = navigation.then(|| message.request_id.clone());
     let (send, receive) = oneshot::channel();
     *app.state::<Pending>().slot.lock().ok()? = Some((message.request_id.clone(), send));
     *app.state::<Pending>().play.lock().ok()? = matches!(message.request, Request::Play { .. }).then(|| PlayPermit {
-        id: message.request_id.clone(), deadline: Instant::now() + Duration::from_millis(2500), claimed: false, prepared: false, accepted: false,
+        id: message.request_id.clone(), deadline: Instant::now() + Duration::from_millis(2500), claimed: false, prepared: false, accepted: false, previous_session: None,
     });
     window
         .emit_to(EventTarget::webview_window("main"), if navigation { "panda-movies-navigation" } else { "panda-movies" }, message)
@@ -384,7 +382,7 @@ pub(crate) fn start(app: AppHandle, key: hmac::Key) {
                 }
                 if let Ok(mut navigation) = app.state::<Pending>().navigation.lock() { *navigation = None; }
                 let abandoned = app.state::<Pending>().play.lock().ok().and_then(|mut play| play.take())
-                    .is_some_and(|p| p.prepared && !p.accepted);
+                    .is_some_and(|p| p.prepared && !p.accepted && p.previous_session.is_none());
                 #[cfg(windows)]
                 if abandoned { let _ = crate::platform::windows::set_fullscreen(&app, false); }
                 #[cfg(not(windows))]
@@ -409,7 +407,7 @@ mod tests {
         *pending.slot.lock().unwrap() = Some(("current".into(), sender));
         *pending.play.lock().unwrap() = Some(PlayPermit {
             id: "current".into(), deadline: Instant::now() + Duration::from_secs(1),
-            claimed: false, prepared: false, accepted: false,
+            claimed: false, prepared: false, accepted: false, previous_session: None,
         });
         assert!(!pending.claim_play("current"));
         pending.playback = true;
@@ -429,11 +427,11 @@ mod tests {
     #[test]
     fn native_start_is_single_use_exact_and_expiring() {
         let pending = Pending { playback: true, ..Pending::default() };
-        *pending.start.lock().unwrap() = Some(("fresh".into(), Instant::now() + Duration::from_secs(1)));
+        *pending.start.lock().unwrap() = Some(("fresh".into(), Instant::now() + Duration::from_secs(1), None));
         assert!(pending.take_start("wrong").is_none());
         assert!(pending.take_start("fresh").is_some());
         assert!(pending.take_start("fresh").is_none());
-        *pending.start.lock().unwrap() = Some(("old".into(), Instant::now()));
+        *pending.start.lock().unwrap() = Some(("old".into(), Instant::now(), None));
         assert!(pending.take_start("old").is_none());
         assert!(pending.start.lock().unwrap().is_none());
     }
