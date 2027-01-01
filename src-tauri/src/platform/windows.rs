@@ -297,8 +297,22 @@ pub(crate) fn prepare_tv_on_main_thread(app: &AppHandle) -> Result<(), String> {
     let (window, hwnd) = main_window(app)?;
     let target = tv_available(&window)?;
     let (left, top, right, bottom) = target;
+    // An explicitly selected replacement can reuse an already prepared TV.
+    // Do not exit fullscreen or move an active player just to re-prepare it.
+    // A manually entered fullscreen on the exact target is also adoptable;
+    // anything on the wrong display remains unavailable without mutation.
     if WINDOW_STATE.lock().map_err(|_| "TV unavailable")?.is_fullscreen {
-        return Err("Window occupied".into());
+        let mut rect: RECT = unsafe { std::mem::zeroed() };
+        if unsafe { GetWindowRect(hwnd, &mut rect) } == 0
+            || (rect.left, rect.top, rect.right, rect.bottom) != target {
+            return Err("Window occupied on another display".into());
+        }
+        {
+            let mut state = WINDOW_STATE.lock().map_err(|_| "TV unavailable")?;
+            if !state.is_fullscreen { return Err("TV placement changed".into()); }
+            state.panda_target = Some(target);
+        }
+        return verify_tv(&window);
     }
     let mut saved: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
     saved.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
