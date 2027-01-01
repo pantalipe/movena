@@ -11,6 +11,8 @@ import { useStreamVerificationStore } from '@/modules/sources/public/store/useSt
 type StreamType = 'live' | 'vod' | 'series';
 
 export interface PlayableStream {
+  /** Ephemeral one-use native TV start authorization; not sent to the bot. */
+  pandaTvRequestId?: string | undefined;
   id: string | number;
   title: string;
   type: StreamType;

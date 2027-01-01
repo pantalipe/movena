@@ -16,14 +16,14 @@ use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, Rect, Webview, W
 use windows_sys::core::{BOOL, GUID};
 use windows_sys::Win32::Foundation::{GetLastError, SetLastError, HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
 };
 use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowLongW, GetWindowPlacement, SetWindowLongW, SetWindowPlacement,
+    GetClientRect, GetWindowLongW, GetWindowPlacement, GetWindowRect, SetWindowLongW, SetWindowPlacement,
     SetWindowPos, GWL_EXSTYLE, GWL_STYLE, HWND_TOP, SWP_FRAMECHANGED, SWP_NOCOPYBITS, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT, WS_BORDER,
     WS_CAPTION, WS_EX_CLIENTEDGE, WS_EX_STATICEDGE, WS_EX_WINDOWEDGE, WS_MAXIMIZE, WS_POPUP,
@@ -150,6 +150,7 @@ struct SavedWindowState {
     placement: Option<WINDOWPLACEMENT>,
     style: Option<u32>,
     ex_style: Option<u32>,
+    panda_target: Option<ScreenRect>,
 }
 
 static WINDOW_STATE: Mutex<SavedWindowState> = Mutex::new(SavedWindowState {
@@ -157,6 +158,7 @@ static WINDOW_STATE: Mutex<SavedWindowState> = Mutex::new(SavedWindowState {
     placement: None,
     style: None,
     ex_style: None,
+    panda_target: None,
 });
 
 unsafe fn set_window_style(hwnd: HWND, index: i32, value: u32, action: &str) -> Result<(), String> {
@@ -236,7 +238,127 @@ fn set_fullscreen_on_main_thread(app: &AppHandle, on: bool) -> Result<bool, Stri
     result
 }
 
+// Select the only available display, or the unambiguous non-primary display.
+// Enumeration order is deliberately irrelevant. With several possible TVs, refuse.
+type DisplayBounds = (bool, i32, i32, u32, u32);
+type ScreenRect = (i32, i32, i32, i32);
+
+fn rect_for(display: DisplayBounds) -> Option<ScreenRect> {
+    let (_, x, y, width, height) = display;
+    let width = i32::try_from(width).ok().filter(|v| *v > 0)?;
+    let height = i32::try_from(height).ok().filter(|v| *v > 0)?;
+    Some((x, y, x.checked_add(width)?, y.checked_add(height)?))
+}
+
+fn tv_topology(displays: &[DisplayBounds]) -> Option<ScreenRect> {
+    match displays {
+        [only] => rect_for(*only),
+        [first, second] if first.0 != second.0 => {
+            let primary = if first.0 { first } else { second };
+            let secondary = if first.0 { second } else { first };
+            let primary_rect = rect_for(*primary)?;
+            let secondary_rect = rect_for(*secondary)?;
+            (primary_rect != secondary_rect).then_some(secondary_rect)
+        }
+        _ => None,
+    }
+}
+
+fn tv_available(window: &WebviewWindow) -> Result<ScreenRect, String> {
+    let monitors = window.available_monitors().map_err(|_| "TV unavailable")?;
+    if let [only] = monitors.as_slice() {
+        return rect_for((true, only.position().x, only.position().y, only.size().width, only.size().height))
+            .ok_or_else(|| "TV unavailable".to_string());
+    }
+    let primary = window.primary_monitor().map_err(|_| "TV unavailable")?;
+    let displays: Vec<_> = monitors.iter().map(|m| (
+        primary.as_ref().is_some_and(|p| m.position() == p.position() && m.size() == p.size()),
+        m.position().x, m.position().y, m.size().width, m.size().height,
+    )).collect();
+    tv_topology(&displays).ok_or_else(|| "TV unavailable".to_string())
+}
+
+pub(crate) fn verify_tv(window: &WebviewWindow) -> Result<(), String> {
+    let target = tv_available(window)?;
+    // Recheck the original target as well as native HWND bounds; a display
+    // hotplug between preparation and playback may NOT redirect an old request.
+    let (_, hwnd) = main_window(window.app_handle())?;
+    let mut rect: RECT = unsafe { std::mem::zeroed() };
+    let state = WINDOW_STATE.lock().map_err(|_| "TV unavailable")?;
+    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0
+        || (rect.left, rect.top, rect.right, rect.bottom) != target
+        || !state.is_fullscreen || state.panda_target != Some(target) {
+        return Err("TV placement failed".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_tv_on_main_thread(app: &AppHandle) -> Result<(), String> {
+    let (window, hwnd) = main_window(app)?;
+    let target = tv_available(&window)?;
+    let (left, top, right, bottom) = target;
+    if WINDOW_STATE.lock().map_err(|_| "TV unavailable")?.is_fullscreen {
+        return Err("Window occupied".into());
+    }
+    let mut saved: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
+    saved.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+    if unsafe { GetWindowPlacement(hwnd, &mut saved) } == 0 { return Err("TV placement failed".into()); }
+    let result = (|| {
+        let mut restored = saved;
+        restored.showCmd = SW_SHOWNORMAL as u32;
+        if unsafe { SetWindowPlacement(hwnd, &restored) } == 0 {
+            return Err("TV placement failed".into());
+        }
+        // SetWindowPlacement uses workspace coordinates. Position explicitly in
+        // physical screen coordinates before applying the native fullscreen style.
+        if unsafe { SetWindowPos(hwnd, HWND_TOP, left, top, right-left, bottom-top, SWP_NOZORDER) } == 0
+            || tv_available(&window)? != target {
+            return Err("TV placement failed".into());
+        }
+        // Strict MonitorFromWindow check inside apply_fullscreen_target prevents
+        // using the wrong display. Exact outer bounds are verified after fullscreen.
+        apply_fullscreen_target(&window, hwnd, true, Some(RECT {left, top, right, bottom}))?;
+        {
+            let mut state = WINDOW_STATE.lock().map_err(|_| "TV unavailable")?;
+            state.panda_target = Some(target);
+            state.placement = Some(saved);
+        }
+        sync_webview_bounds(&window, hwnd);
+        verify_tv(&window)
+    })();
+    if result.is_err() {
+        let _ = apply_fullscreen(&window, hwnd, false);
+        let _ = unsafe { SetWindowPlacement(hwnd, &saved) };
+        if let Ok(mut state) = WINDOW_STATE.lock() { state.panda_target = None; }
+        sync_webview_bounds(&window, hwnd);
+    }
+    result
+}
+
+#[cfg(test)]
+mod panda_tv_tests {
+    use super::tv_topology;
+    #[test]
+    fn single_display_or_unique_secondary_without_order_assumptions() {
+        let primary = (true, 0, 0, 1920, 1080);
+        let tv = (false, -1600, -20, 1280, 720);
+        assert_eq!(tv_topology(&[primary]), Some((0,0,1920,1080)));
+        assert_eq!(tv_topology(&[tv]), Some((-1600,-20,-320,700)));
+        assert_eq!(tv_topology(&[tv, primary]), Some((-1600,-20,-320,700)));
+        assert_eq!(tv_topology(&[primary, tv]), Some((-1600,-20,-320,700)));
+        assert_eq!(tv_topology(&[primary, (false,1920,0,800,600)]), Some((1920,0,2720,600)));
+        for invalid in [vec![], vec![primary, primary], vec![primary,tv,tv],
+            vec![primary,(false,0,0,1920,1080)], vec![primary,(true,1920,0,1280,720)],
+            vec![(false,0,0,0,720)], vec![(true,i32::MAX,0,2,720)]] {
+            assert_eq!(tv_topology(&invalid), None);
+        }
+    }
+}
 fn apply_fullscreen(window: &WebviewWindow, hwnd: HWND, on: bool) -> Result<bool, String> {
+    apply_fullscreen_target(window, hwnd, on, None)
+}
+
+fn apply_fullscreen_target(window: &WebviewWindow, hwnd: HWND, on: bool, target: Option<RECT>) -> Result<bool, String> {
     let mut state = WINDOW_STATE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -274,13 +396,19 @@ fn apply_fullscreen(window: &WebviewWindow, hwnd: HWND, on: bool) -> Result<bool
             //
             //    The *saved* placement (step 1) still records the original
             //    `showCmd = SW_SHOWMAXIMIZED`, so the exit path re-maximizes.
-            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let monitor = MonitorFromWindow(hwnd, if target.is_some() { MONITOR_DEFAULTTONULL } else { MONITOR_DEFAULTTONEAREST });
             let mut mi: MONITORINFO = std::mem::zeroed();
             mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
             if GetMonitorInfoW(monitor, &mut mi) == 0 {
                 return Err("Failed to query monitor info".to_string());
             }
             let rc = mi.rcMonitor;
+            if let Some(target) = target {
+                if (rc.left, rc.top, rc.right, rc.bottom)
+                    != (target.left, target.top, target.right, target.bottom) {
+                    return Err("TV unavailable".into());
+                }
+            }
 
             if wp.showCmd == SW_SHOWMAXIMIZED as u32 {
                 log::info!("clearing maximize state before entering fullscreen");
@@ -424,6 +552,7 @@ fn apply_fullscreen(window: &WebviewWindow, hwnd: HWND, on: bool) -> Result<bool
             }
 
             state.is_fullscreen = false;
+            state.panda_target = None;
             state.placement = None;
             state.style = None;
             state.ex_style = None;

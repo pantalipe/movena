@@ -47,6 +47,13 @@ pub struct NativePlayerManager {
 unsafe impl Send for NativePlayerManager {}
 unsafe impl Sync for NativePlayerManager {}
 
+impl NativePlayerManager {
+    pub(crate) fn occupied(&self) -> bool {
+        self.handle.lock().map_or(true, |handle| handle.is_some())
+            || self.alive.load(Ordering::SeqCst)
+    }
+}
+
 #[derive(Serialize, Clone)]
 struct MpvEventPayload {
     #[serde(rename = "type")]
@@ -198,6 +205,8 @@ impl NativePlayerManager {
 #[serde(rename_all = "camelCase")]
 pub struct MpvStartOptions {
     #[serde(default)]
+    panda_tv_request_id: Option<String>,
+    #[serde(default)]
     session_id: Option<String>,
     url: String,
     hwdec: String,
@@ -298,6 +307,7 @@ pub fn mpv_start(
     options: MpvStartOptions,
 ) -> Result<(), String> {
     let MpvStartOptions {
+        panda_tv_request_id,
         session_id,
         url,
         hwdec,
@@ -322,6 +332,14 @@ pub fn mpv_start(
         session_id.filter(|value| !value.is_empty() && value.len() <= 128 && value.is_ascii());
     let http_options = build_http_options(http_headers)?;
     let _lifecycle = state.lifecycle.lock().map_err(|e| e.to_string())?;
+
+    // A TV request cannot replace a local player. Recheck HWND bounds at the
+    // native start entrypoint, after React effects and before stop/load.
+    if let Some(id) = panda_tv_request_id.as_deref() {
+        if state.occupied() || !crate::panda_movies::consume_tv_start(&app, id) {
+            return Err("Play on TV authorization expired or target unavailable".into());
+        }
+    }
 
     // Stop any existing instance first
     stop_internal(&app, &state);

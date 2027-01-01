@@ -4,6 +4,7 @@ import { tauriApi } from '@/platform/tauri';
 import { ConfirmDialog } from '@/shared/ui/ConfirmDialog';
 import { createPandaMovies, type MovieCatalogue, type MoviePrompt } from '../lib/pandaMovies';
 import type { MediaItem } from '../model/media';
+import { pandaTvPlayback } from '../lib/pandaTvPlayback';
 
 interface PandaMovieDialogProps extends MovieCatalogue {
   onDetails: (movie: MediaItem) => void;
@@ -26,6 +27,8 @@ export function PandaMovieDialog({
       tauriApi.pandaMovieReply,
       setPrompt,
       onDetails,
+      undefined,
+      pandaTvPlayback,
     );
     const listener = desktopApi
       .onPandaMovies((message) => {

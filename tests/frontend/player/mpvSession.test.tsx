@@ -67,6 +67,25 @@ beforeEach(() => {
 });
 
 describe('native MPV session lifecycle', () => {
+  it('carries the TV lease to native start and surfaces native refusal', async () => {
+    const ticket = 'a'.repeat(32);
+    native.mpvStart.mockRejectedValue(
+      new Error('Play on TV authorization expired or target unavailable'),
+    );
+    act(() =>
+      usePlayerStore.getState().playStream({ ...stream, fallbacks: [], pandaTvRequestId: ticket }),
+    );
+    const { result, unmount } = renderHook(() => useMpvSession());
+    await waitFor(() => expect(native.mpvStart).toHaveBeenCalledTimes(1));
+    expect(native.mpvStart).toHaveBeenCalledWith(
+      expect.objectContaining({ pandaTvRequestId: ticket }),
+    );
+    await waitFor(() =>
+      expect(result.current.errorMessage).toContain('Play on TV authorization expired'),
+    );
+    unmount();
+  });
+
   it('starts only after the event listener is installed and passes the session settings', async () => {
     act(() => usePlayerStore.getState().playStream(stream));
     const { unmount } = renderHook(() => useMpvSession());

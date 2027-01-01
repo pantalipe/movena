@@ -347,6 +347,7 @@ export function useMpvSession(): MpvSessionState {
         const playbackSessionId = usePlayerStore.getState().sessionId;
         const startSettings = useSettingsStore.getState();
         await tauriApi.mpvStart({
+          pandaTvRequestId: activeStream.pandaTvRequestId,
           sessionId: playbackSessionId ?? undefined,
           url: activeStream.streamUrl,
           hwdec: startSettings.hardwareAcceleration ? startSettings.hwdecMode : 'no',

@@ -17,7 +17,7 @@ const film = (overrides = {}) => ({
   ...overrides,
 });
 
-function fixture(items = [film()], ack = async () => true) {
+function fixture(items = [film()], ack = async () => true, playback) {
   const view = {
     items,
     sources: new Set(['enabled']),
@@ -38,6 +38,7 @@ function fixture(items = [film()], ack = async () => true) {
     (prompt) => (flow.prompt = prompt),
     (item) => flow.opened.push(item),
     () => flow.time,
+    playback,
   );
   async function send(request) {
     const index = flow.replies.length;
@@ -80,6 +81,110 @@ test('the only exported data is a bounded list of display titles and fresh ticke
   assert.deepEqual(await f.select(first.items[0].id), denied);
   assert.deepEqual(await f.search('Outro'), { status: 'results', items: [] });
   assert.deepEqual(await f.select(second.items[0].id), denied);
+});
+
+test('play is a separate opt-in, single-use action with no desktop prompt', async () => {
+  const played = [];
+  const playback = {
+    busy: () => false,
+    play: async (...args) => {
+      played.push(args);
+      return true;
+    },
+  };
+  const f = fixture([film()], undefined, playback);
+  const legacy = await f.search();
+  assert.equal(legacy.items[0].play, undefined);
+  assert.deepEqual(await f.send({ op: 'play', id: legacy.items[0].id }), denied);
+  const result = await f.send({ op: 'searchplay', query: 'orbita' });
+  assert.equal(result.items[0].play, true);
+  await f.send({ op: 'play', id: result.items[0].id });
+  assert.equal(played.length, 1);
+  assert.equal(played[0][0], f.view.items[0]);
+  assert.equal(played[0][2](), true);
+  assert.equal(f.prompt, null);
+  assert.deepEqual(f.opened, []);
+  assert.deepEqual(await f.select(result.items[0].id), denied);
+  assert.deepEqual(await f.send({ op: 'play', id: result.items[0].id }), denied);
+  const off = fixture();
+  assert.equal((await off.send({ op: 'searchplay', query: 'orbita' })).items[0].play, undefined);
+});
+
+test('busy, invalid, stale, hidden, disabled and expired play never dispatch', async () => {
+  for (const revoke of [
+    (f) => f.view.sources.clear(),
+    (f) => f.view.hidden.add('fiction'),
+    (f) => f.view.categories.clear(),
+    (f) => f.view.items.splice(0),
+    (f) => {
+      f.time = 90_000;
+    },
+    (f) => f.dispose(),
+    (f) => {
+      f.occupied = true;
+    },
+  ]) {
+    let calls = 0;
+    let f;
+    const playback = {
+      busy: () => f.occupied,
+      play: async () => {
+        calls++;
+        return true;
+      },
+    };
+    f = fixture([film()], undefined, playback);
+    f.occupied = false;
+    const result = await f.send({ op: 'searchplay', query: 'orbita' });
+    revoke(f);
+    await f.send({ op: 'play', id: result.items[0].id });
+    assert.equal(calls, 0);
+  }
+});
+
+test('failed playback consumes menu; navigation during prep invalidates current guard', async () => {
+  let occupied = true;
+  let dispatched = 0;
+  const busy = fixture([film()], undefined, {
+    busy: () => occupied,
+    play: async () => {
+      dispatched++;
+      return true;
+    },
+  });
+  const result = await busy.send({ op: 'searchplay', query: 'orbita' });
+  await busy.send({ op: 'play', id: result.items[0].id });
+  occupied = false;
+  await busy.send({ op: 'play', id: result.items[0].id });
+  assert.equal(dispatched, 0);
+  for (const fail of [
+    async () => false,
+    async () => {
+      throw new Error('private');
+    },
+  ]) {
+    const f = fixture([film()], undefined, { busy: () => false, play: fail });
+    const { items } = await f.send({ op: 'searchplay', query: 'orbita' });
+    assert.deepEqual(await f.send({ op: 'play', id: items[0].id }), denied);
+    assert.deepEqual(await f.select(items[0].id), denied);
+  }
+  const gate = Promise.withResolvers();
+  let valid;
+  const f = fixture([film()], undefined, {
+    busy: () => false,
+    play: async (_, __, current) => {
+      await gate.promise;
+      valid = current();
+      return false;
+    },
+  });
+  const { items } = await f.send({ op: 'searchplay', query: 'orbita' });
+  const pending = f.send({ op: 'play', id: items[0].id });
+  assert.deepEqual(await f.send({ op: 'play', id: items[0].id }), denied);
+  f.dispose();
+  gate.resolve();
+  await pending;
+  assert.equal(valid, false);
 });
 
 test('unknown, extra, malformed or oversized messages fail closed', async () => {

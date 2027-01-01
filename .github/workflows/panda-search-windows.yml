@@ -2,7 +2,7 @@ name: Panda Search Windows experimental build
 
 on:
   push:
-    branches: [ci/panda-search-windows]
+    branches: [ci/panda-tv-windows]
   workflow_dispatch:
 
 permissions:
@@ -39,6 +39,8 @@ jobs:
           node --version
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: node --test tests/pandaMovies.node.mjs
+      - run: npx tsc -p config/tsconfig.frontend-tests.json --incremental false
+      - run: npm test -- tests/frontend/catalog/pandaTvPlayback.test.tsx tests/frontend/catalog/movieDetailsDialog.test.tsx tests/frontend/player/mpvSession.test.tsx --pool=threads --maxWorkers=2
       - run: npm test -- tests/frontend/catalog/catalogPage.test.tsx tests/frontend/platform/desktopApi.test.ts tests/frontend/platform/ipc.test.ts --pool=threads --maxWorkers=2
       - name: Restore pinned Windows playback runtime
         uses: actions/cache@v6
@@ -58,7 +60,7 @@ jobs:
         shell: pwsh
         run: |
           $env:PATH = "$(Resolve-Path 'src-tauri/lib/mpv-dev');$env:PATH"
-          cargo test --locked --manifest-path src-tauri/Cargo.toml panda_movies::tests
+          cargo test --locked --manifest-path src-tauri/Cargo.toml panda_
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Compile isolated Windows application without installer
         run: npm run tauri -- build --debug --no-bundle --config src-tauri/tauri.panda-test.conf.json

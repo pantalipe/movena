@@ -15,6 +15,11 @@ export interface MoviePrompt {
   finish: (accepted: boolean) => void;
 }
 
+export interface MoviePlayback {
+  busy: () => boolean;
+  play: (movie: MediaItem, requestId: string, current: () => boolean) => Promise<boolean>;
+}
+
 const maxMovies = 20_000;
 const lifetimeMs = 90_000;
 const opaque = (id: string) => typeof id === 'string' && /^[0-9a-f]{32}$/.test(id);
@@ -56,18 +61,21 @@ export function createPandaMovies(
   prompt: (dialog: MoviePrompt | null) => void,
   openDetails: (movie: MediaItem) => void,
   now = () => performance.now(),
+  playback?: MoviePlayback,
 ) {
   const choices = new Map<string, MediaItem>();
   let expires = 0;
   let pending: string | undefined;
   let closed = false;
+  let playMenu = false;
 
   function current(movie: MediaItem) {
     return !closed && now() < expires && view.items.includes(movie) && allowed(view, movie);
   }
 
-  function search(query: string): PandaMovieReply {
+  function search(query: string, play: boolean): PandaMovieReply {
     choices.clear();
+    playMenu = play && !!playback;
     if (!safeText(query, 2, 80) || view.items.length > maxMovies) return { status: 'unavailable' };
     const needle = fold(query);
     const items = [];
@@ -75,7 +83,7 @@ export function createPandaMovies(
       if (!allowed(view, movie) || !fold(movie.title).includes(needle)) continue;
       const id = crypto.randomUUID().replaceAll('-', '');
       choices.set(id, movie);
-      items.push({ id, title: movie.title });
+      items.push({ id, title: movie.title, ...(playMenu ? { play: true as const } : {}) });
       if (items.length === 5) break;
     }
     expires = now() + lifetimeMs;
@@ -86,9 +94,29 @@ export function createPandaMovies(
     if (closed || !opaque(message?.requestId) || Object.keys(message).length !== 2) return;
     const { requestId, request } = message;
     if (!pending && request && Object.keys(request).length === 2) {
-      if (request.op === 'search') {
-        await reply(requestId, search(request.query));
+      if (request.op === 'search' || request.op === 'searchplay') {
+        await reply(requestId, search(request.query, request.op === 'searchplay'));
         return;
+      }
+      if (request.op === 'play' && opaque(request.id)) {
+        const movie = choices.get(request.id);
+        if (playMenu && playback && movie) {
+          choices.clear();
+          if (!current(movie) || playback.busy()) {
+            await reply(requestId, { status: 'unavailable' });
+            return;
+          }
+          pending = request.id;
+          try {
+            // The adapter acknowledges the exact native request immediately before
+            // committing the public player model. No desktop confirmation for play.
+            if (await playback.play(movie, requestId, () => current(movie))) return;
+          } catch {
+            /* Only a bounded unavailable status may cross IPC. */
+          } finally {
+            pending = undefined;
+          }
+        }
       }
       if (request.op === 'select' && opaque(request.id)) {
         const ticket = request.id;

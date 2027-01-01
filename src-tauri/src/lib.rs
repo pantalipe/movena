@@ -26,9 +26,10 @@ pub fn run() {
     builder
         .manage(player::NativePlayerManager::default())
         .manage(downloads::DownloadManager::default())
-        .manage(panda_movies::Pending::default())
+        .manage(panda_movies::Pending::configured())
         .invoke_handler(tauri::generate_handler![
             panda_movies::panda_movie_reply,
+            panda_movies::panda_movie_prepare_tv,
             platform::commands::player_set_fullscreen,
             platform::commands::player_set_cursor_hidden,
             credentials::xtream::credential_store,

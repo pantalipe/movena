@@ -4,7 +4,7 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use serde::{Deserialize, Serialize};
-use std::{sync::Mutex, time::Duration};
+use std::{sync::Mutex, time::{Duration, Instant}};
 use tauri::{AppHandle, Emitter, EventTarget, Manager, WebviewWindow};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -54,7 +54,9 @@ fn valid_text(text: &str, min: usize, max: usize) -> bool {
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 enum Request {
     Search { query: String },
+    Searchplay { query: String },
     Select { id: String },
+    Play { id: String },
 }
 
 #[derive(Clone, Serialize)]
@@ -69,6 +71,8 @@ struct Message {
 pub(crate) struct Choice {
     id: String,
     title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    play: Option<bool>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -76,6 +80,7 @@ pub(crate) struct Choice {
 pub(crate) enum Reply {
     Results { items: Vec<Choice> },
     Pending {},
+    Accepted {},
     Unavailable {},
 }
 
@@ -83,11 +88,13 @@ impl Request {
     fn accepts(&self, reply: &Reply) -> bool {
         match (self, reply) {
             (_, Reply::Unavailable {}) | (Self::Select { .. }, Reply::Pending {}) => true,
-            (Self::Search { .. }, Reply::Results { items }) => {
+            (Self::Play { .. }, Reply::Accepted {}) => true,
+            (Self::Search { .. } | Self::Searchplay { .. }, Reply::Results { items }) => {
                 items.len() <= 5
                     && items
                         .iter()
-                        .all(|item| hex(&item.id, 32) && valid_text(&item.title, 1, 96))
+                        .all(|item| hex(&item.id, 32) && valid_text(&item.title, 1, 96)
+                            && (item.play.is_none() || matches!(self, Self::Searchplay { .. }) && item.play == Some(true)))
             }
             _ => false,
         }
@@ -111,9 +118,58 @@ fn trusted(window: &WebviewWindow) -> bool {
 #[derive(Default)]
 pub(crate) struct Pending {
     slot: Mutex<Option<(String, oneshot::Sender<Reply>)>>,
+    play: Mutex<Option<PlayPermit>>,
+    playback: bool,
+    start: Mutex<Option<(String, Instant)>>,
+}
+
+pub(crate) fn consume_tv_start(app: &AppHandle, id: &str) -> bool {
+    let pending = app.state::<Pending>();
+    if !pending.playback { return false; }
+    let Some(deadline) = pending.take_start(id) else { return false; };
+    let Some(window) = app.get_webview_window("main").filter(trusted) else { return false; };
+    #[cfg(windows)]
+    return crate::platform::windows::verify_tv(&window).is_ok() && Instant::now() < deadline;
+    #[cfg(not(windows))]
+    { let _ = (window, deadline); false }
+}
+
+struct PlayPermit {
+    id: String,
+    deadline: Instant,
+    claimed: bool,
+    prepared: bool,
+    accepted: bool,
 }
 
 impl Pending {
+    fn take_start(&self, id: &str) -> Option<Instant> {
+        let mut start = self.start.lock().ok()?;
+        let (_, deadline) = start.take_if(|(expected, _)| expected.as_str() == id)?;
+        (self.playback && Instant::now() < deadline).then_some(deadline)
+    }
+    pub(crate) fn configured() -> Self {
+        Self { playback: cfg!(windows) && std::env::var("MOVENA_PANDA_PLAYBACK").as_deref() == Ok("1"), ..Self::default() }
+    }
+
+    fn live(&self, id: &str) -> bool {
+        self.slot.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|(expected, sender)| expected == id && !sender.is_closed()))
+    }
+
+    fn valid_play(&self, id: &str, prepared: bool) -> bool {
+        self.playback && self.live(id) && self.play.lock().is_ok_and(|play| play.as_ref().is_some_and(|p|
+            p.id == id && Instant::now() < p.deadline && (!prepared || p.prepared)))
+    }
+
+    fn claim_play(&self, id: &str) -> bool {
+        if !self.playback || !self.live(id) { return false; }
+        let Ok(mut permit) = self.play.lock() else { return false; };
+        let Some(p) = permit.as_mut() else { return false; };
+        if p.id != id || p.claimed || Instant::now() >= p.deadline { return false; }
+        p.claimed = true;
+        true
+    }
+
     fn complete(&self, id: &str, reply: Reply) -> bool {
         let Ok(mut slot) = self.slot.lock() else {
             return false;
@@ -129,13 +185,68 @@ pub(crate) fn panda_movie_reply(
     request_id: String,
     reply: Reply,
 ) -> bool {
+    if matches!(reply, Reply::Accepted {}) {
+        if !trusted(&window) || !window.state::<Pending>().valid_play(&request_id, true) {
+            return false;
+        }
+        #[cfg(windows)]
+        if crate::platform::windows::verify_tv(&window).is_err()
+            || window.state::<crate::player::NativePlayerManager>().occupied() {
+            return false;
+        }
+        // Publish acceptance under the permit lock before waking the transport.
+        // Its timeout cleanup must never undo a successfully accepted placement.
+        let pending = window.state::<Pending>();
+        let Ok(mut permit) = pending.play.lock() else { return false; };
+        let Some(p) = permit.as_mut() else { return false; };
+        if p.id != request_id || !p.prepared || Instant::now() >= p.deadline || !pending.live(&request_id) { return false; }
+        let Ok(mut start) = pending.start.lock() else { return false; };
+        *start = Some((request_id.clone(), p.deadline));
+        p.accepted = pending.complete(&request_id, reply);
+        if !p.accepted { *start = None; }
+        return p.accepted;
+    }
     trusted(&window) && window.state::<Pending>().complete(&request_id, reply)
+}
+
+#[tauri::command(async)]
+pub(crate) fn panda_movie_prepare_tv(window: WebviewWindow, request_id: String) -> bool {
+    let pending = window.state::<Pending>();
+    if !trusted(&window) || !pending.claim_play(&request_id) { return false; }
+    #[cfg(windows)]
+    {
+        let app = window.app_handle().clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        let handle = app.clone();
+        if app.run_on_main_thread(move || {
+            let pending = handle.state::<Pending>();
+            // Hold the lease through native mutation so timeout cleanup cannot
+            // clear it between authorization and recording the applied placement.
+            let result = (|| {
+                let mut permit = pending.play.lock().ok()?;
+                let p = permit.as_mut().filter(|p| p.id == request_id)?;
+                if !pending.playback || Instant::now() >= p.deadline || !pending.live(&request_id)
+                    || handle.get_webview_window("main").filter(trusted).is_none()
+                    || handle.state::<crate::player::NativePlayerManager>().occupied() { return None; }
+                crate::platform::windows::prepare_tv_on_main_thread(&handle).ok()?;
+                p.prepared = true;
+                Some(Instant::now() < p.deadline && pending.live(&request_id))
+            })().unwrap_or(false);
+            let _ = send.send(result);
+        }).is_err() { return false; }
+        return receive.recv().unwrap_or(false);
+    }
+    #[cfg(not(windows))]
+    false
 }
 
 async fn ask_page(app: &AppHandle, message: Message) -> Option<Reply> {
     let window = app.get_webview_window("main").filter(trusted)?;
     let (send, receive) = oneshot::channel();
     *app.state::<Pending>().slot.lock().ok()? = Some((message.request_id.clone(), send));
+    *app.state::<Pending>().play.lock().ok()? = matches!(message.request, Request::Play { .. }).then(|| PlayPermit {
+        id: message.request_id.clone(), deadline: Instant::now() + Duration::from_millis(2500), claimed: false, prepared: false, accepted: false,
+    });
     window
         .emit_to(EventTarget::webview_window("main"), "panda-movies", message)
         .ok()?;
@@ -156,8 +267,8 @@ fn authenticate(key: &hmac::Key, handshake: &[u8; 36], frame: &[u8]) -> Option<R
     hmac::verify(key, &signed_part(b'Q', handshake, body), tag).ok()?;
     let request = serde_json::from_slice(body).ok()?;
     match &request {
-        Request::Search { query } if valid_text(query, 2, 80) => Some(request),
-        Request::Select { id } if hex(id, 32) => Some(request),
+        Request::Search { query } | Request::Searchplay { query } if valid_text(query, 2, 80) => Some(request),
+        Request::Select { id } | Request::Play { id } if hex(id, 32) => Some(request),
         _ => None,
     }
 }
@@ -182,7 +293,14 @@ async fn serve(app: &AppHandle, key: &hmac::Key, mut stream: TcpStream) -> Optio
         .read_to_end(&mut frame)
         .await
         .ok()?;
-    let request = authenticate(key, &handshake, &frame)?;
+    let mut request = authenticate(key, &handshake, &frame)?;
+    if !app.state::<Pending>().playback {
+        request = match request {
+            Request::Searchplay { query } => Request::Search { query },
+            Request::Play { .. } => return None,
+            other => other,
+        };
+    }
     let message = Message {
         request_id: format!("{:032x}", u128::from_be_bytes(nonce)),
         request: request.clone(),
@@ -211,6 +329,12 @@ pub(crate) fn start(app: AppHandle, key: hmac::Key) {
                 if let Ok(mut slot) = app.state::<Pending>().slot.lock() {
                     *slot = None;
                 }
+                let abandoned = app.state::<Pending>().play.lock().ok().and_then(|mut play| play.take())
+                    .is_some_and(|p| p.prepared && !p.accepted);
+                #[cfg(windows)]
+                if abandoned { let _ = crate::platform::windows::set_fullscreen(&app, false); }
+                #[cfg(not(windows))]
+                let _ = abandoned;
             }
         }
     });
@@ -222,6 +346,57 @@ mod tests {
 
     fn test_key() -> hmac::Key {
         configured_key("1", &"0123456789abcdef".repeat(4)).unwrap()
+    }
+
+    #[test]
+    fn playback_lease_is_explicit_live_exact_fresh_and_one_use() {
+        let mut pending = Pending::default();
+        let (sender, receiver) = oneshot::channel();
+        *pending.slot.lock().unwrap() = Some(("current".into(), sender));
+        *pending.play.lock().unwrap() = Some(PlayPermit {
+            id: "current".into(), deadline: Instant::now() + Duration::from_secs(1),
+            claimed: false, prepared: false, accepted: false,
+        });
+        assert!(!pending.claim_play("current"));
+        pending.playback = true;
+        assert!(!pending.claim_play("stale"));
+        assert!(!pending.valid_play("current", true));
+        assert!(pending.claim_play("current"));
+        assert!(!pending.claim_play("current"));
+        pending.play.lock().unwrap().as_mut().unwrap().prepared = true;
+        assert!(pending.valid_play("current", true));
+        pending.play.lock().unwrap().as_mut().unwrap().deadline = Instant::now();
+        assert!(!pending.valid_play("current", true));
+        pending.play.lock().unwrap().as_mut().unwrap().deadline = Instant::now() + Duration::from_secs(1);
+        drop(receiver);
+        assert!(!pending.valid_play("current", true));
+    }
+
+    #[test]
+    fn native_start_is_single_use_exact_and_expiring() {
+        let pending = Pending { playback: true, ..Pending::default() };
+        *pending.start.lock().unwrap() = Some(("fresh".into(), Instant::now() + Duration::from_secs(1)));
+        assert!(pending.take_start("wrong").is_none());
+        assert!(pending.take_start("fresh").is_some());
+        assert!(pending.take_start("fresh").is_none());
+        *pending.start.lock().unwrap() = Some(("old".into(), Instant::now()));
+        assert!(pending.take_start("old").is_none());
+        assert!(pending.start.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn separate_play_contract_cannot_accept_details_or_client_transport() {
+        let parse = |body: &str| authenticate(&test_key(), &handshake(), &frame(body));
+        let play = parse(r#"{"op":"play","id":"0123456789abcdef0123456789abcdef"}"#).unwrap();
+        assert!(play.accepts(&Reply::Accepted {}));
+        assert!(!play.accepts(&Reply::Pending {}));
+        assert!(parse(r#"{"op":"play","id":"0123456789abcdef0123456789abcdef","url":"fixture"}"#).is_none());
+        let search = parse(r#"{"op":"search","query":"ab"}"#).unwrap();
+        let searchplay = parse(r#"{"op":"searchplay","query":"ab"}"#).unwrap();
+        let results = Reply::Results { items: vec![Choice { id: "a".repeat(32), title: "Azul".into(), play: Some(true) }] };
+        assert!(!search.accepts(&results));
+        assert!(searchplay.accepts(&results));
+        assert!(!searchplay.accepts(&Reply::Accepted {}));
     }
 
     fn handshake() -> [u8; 36] {
@@ -310,6 +485,7 @@ mod tests {
         let choice = || Choice {
             id: "a".repeat(32),
             title: "Azul".into(),
+            play: None,
         };
         assert!(!search.accepts(&Reply::Results {
             items: (0..6).map(|_| choice()).collect(),
