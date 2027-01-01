@@ -13,17 +13,14 @@ const f = vi.hoisted(() => ({
   receive: null as ((message: PandaMovieMessage) => void) | null,
   movies: null as ((message: PandaMovieMessage) => void) | null,
   reply: vi.fn(),
-  close: null as (() => void) | null,
+  category: null as string | null,
+  setSelectedCategory: vi.fn(),
   unlisten: vi.fn(),
   unmovies: vi.fn(),
 }));
 vi.mock('@/platform/desktop', () => ({
   desktopApi: {
     isDesktop: () => f.desktop,
-    onCloseRequested: async (handler: () => void) => {
-      f.close = handler;
-      return () => {};
-    },
     onPandaMoviesNavigation: async (handler: typeof f.receive) => {
       f.receive = handler;
       return f.unlisten;
@@ -35,6 +32,9 @@ vi.mock('@/platform/desktop', () => ({
   },
 }));
 vi.mock('@/platform/tauri', () => ({ tauriApi: { pandaMovieReply: f.reply } }));
+vi.mock('@/modules/settings/public/store/useSettingsStore', () => ({
+  useSettingsStore: { getState: () => ({ selectedCategoryIds: { vod: f.category }, setSelectedCategory: f.setSelectedCategory }) },
+}));
 vi.mock('@/modules/playback/public/store/usePlayerStore', () => ({
   usePlayerStore: { getState: () => f.player },
 }));
@@ -85,6 +85,8 @@ beforeEach(() => {
   f.receive = null;
   f.movies = null;
   f.player.activeStream = null;
+  f.category = null;
+  f.setSelectedCategory.mockImplementation((_type, id) => { f.category = id; });
   f.source = { isInitializing: false, initializationError: null };
   f.auth = { isInitializing: false, initializationError: null };
   f.reply.mockResolvedValue(true);
@@ -102,6 +104,14 @@ it('does nothing on normal startup; authenticated fixed navigation waits for com
   await act(async () => {});
   expect(f.unlisten).toHaveBeenCalledOnce();
   expect(f.unmovies).toHaveBeenCalledOnce();
+});
+
+it('resets the saved Movies category and waits for committed all-category listener', async () => {
+  mount('/movies', false, true);
+  f.category = 'other-category';
+  expect(await request()).toEqual({ status: 'pending' });
+  expect(f.setSelectedCategory).toHaveBeenCalledExactlyOnceWith('vod', null);
+  expect(await request()).toEqual({ status: 'ready' });
 });
 
 it('Movies without loaded catalogue remains pending, including while sources initialize', async () => {
@@ -152,7 +162,7 @@ it('rechecks current player state, shutdown and unmount before processing events
   f.player.activeStream = {};
   expect(await request()).toEqual({ status: 'unavailable' });
   f.player.activeStream = null;
-  f.close?.();
+  window.dispatchEvent(new Event('pagehide'));
   expect(await request()).toEqual({ status: 'unavailable' });
   view.unmount();
   f.reply.mockClear();

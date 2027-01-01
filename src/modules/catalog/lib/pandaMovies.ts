@@ -1,7 +1,7 @@
 import type { PandaMovieMessage, PandaMovieReply } from '@/platform/contracts';
 import type { MediaItem } from '../model/media';
 
-/** A single committed Movies view, after category, visibility and genre filtering. */
+/** A committed Movies catalogue; source and hidden-category visibility are checked per item. */
 export interface MovieCatalogue {
   items: readonly MediaItem[];
   sources: ReadonlySet<string>;

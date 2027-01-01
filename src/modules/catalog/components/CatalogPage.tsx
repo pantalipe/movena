@@ -214,13 +214,14 @@ export function CatalogPage({
         onPandaDetails &&
         sources.isAvailable &&
         !sources.isLoading &&
+        activeCategoryId === null &&
         catalogReady &&
         categoriesReady &&
-        !isFetching &&
-        !areCategoriesFetching && (
+        (!isFetching || allItems.length > 0) &&
+        (!areCategoriesFetching || categories.length > 0) && (
           <PandaMovieDialog
             key={sources.queryScope}
-            items={items}
+            items={allItems}
             sources={availableIds}
             categories={categoryNameMap}
             hidden={hiddenCategoryIds}

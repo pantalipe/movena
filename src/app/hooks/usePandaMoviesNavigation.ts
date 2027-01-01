@@ -6,6 +6,7 @@ import { usePlayerStore } from '@/modules/playback/public/store/usePlayerStore';
 import { useSourceStore } from '@/modules/sources/public/store/useSourceStore';
 import { useAuthStore } from '@/modules/sources/public/store/useAuthStore';
 import { pandaMoviesReady } from '@/shared/lib/pandaMovieReadiness';
+import { useSettingsStore } from '@/modules/settings/public/store/useSettingsStore';
 
 const safePages = new Set([
   '/',
@@ -21,7 +22,7 @@ const safePages = new Set([
   '/upcoming',
 ]);
 
-/** Registered at the root, never changes filters or interrupts a local workflow. */
+/** Authenticated Movies navigation selects all visible categories; never interrupts a local workflow. */
 export function usePandaMoviesNavigation(blocked: boolean) {
   const location = useLocation();
   const navigate = useNavigate();
@@ -38,7 +39,8 @@ export function usePandaMoviesNavigation(blocked: boolean) {
     };
     window.addEventListener('pagehide', close);
     window.addEventListener('beforeunload', close);
-    const closeListener = desktopApi.onCloseRequested(close).catch(() => undefined);
+    // Do not subscribe using onCloseRequested: Tauri then requires a destroy
+    // permission which the minimal desktop capability intentionally omits.
     const listener = desktopApi
       .onPandaMoviesNavigation((message) => {
         if (
@@ -67,8 +69,11 @@ export function usePandaMoviesNavigation(blocked: boolean) {
         if (!unavailable && !failed) {
           status = 'pending';
           if (!initializing) {
+            const settings = useSettingsStore.getState();
+            const resetCategory = settings.selectedCategoryIds.vod !== null;
+            if (resetCategory) settings.setSelectedCategory('vod', null);
             if (page.pathname !== '/movies') void state.current.navigate('/movies');
-            else if (pandaMoviesReady()) status = 'ready';
+            else if (!resetCategory && pandaMoviesReady()) status = 'ready';
           }
         }
         void tauriApi.pandaMovieReply(message.requestId, { status }).catch(() => undefined);
@@ -79,7 +84,6 @@ export function usePandaMoviesNavigation(blocked: boolean) {
       window.removeEventListener('pagehide', close);
       window.removeEventListener('beforeunload', close);
       void listener.then((unlisten) => unlisten?.());
-      void closeListener.then((unlisten) => unlisten?.());
     };
   }, []);
 }

@@ -100,7 +100,6 @@ export const desktopApi = {
   minimizeWindow: () => getCurrentWindow().minimize(),
   toggleMaximizeWindow: () => getCurrentWindow().toggleMaximize(),
   closeWindow: () => getCurrentWindow().close(),
-  onCloseRequested: (handler: () => void) => getCurrentWindow().onCloseRequested(handler),
   setAlwaysOnTop: (alwaysOnTop: boolean) => getCurrentWindow().setAlwaysOnTop(alwaysOnTop),
 
   openPath: (options: DesktopOpenDialogOptions) =>
